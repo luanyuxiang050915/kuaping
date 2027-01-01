@@ -32,7 +32,7 @@ internal static class Program
             store.Save(cfg);
         }
 
-        Log.Info($"启动 role={cfg.Role} elevated={Elevation.IsAdmin()} args=[{string.Join(" ", args)}]");
+        Log.Info($"启动 跨屏键鼠 v{AppInfo.Version} role={cfg.Role} elevated={Elevation.IsAdmin()} args=[{string.Join(" ", args)}]");
         var app = new TrayApp(cfg, store, opts);
         if (app.StartupFailed) return 1;
         Application.Run(app);

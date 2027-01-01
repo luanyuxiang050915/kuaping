@@ -21,6 +21,9 @@ internal static class SelfTest
         bool admin = Elevation.IsAdmin();
         Check("管理员权限", admin, admin ? "已提权" : "降权运行：无法控制系统级窗口和 UAC 窗口");
 
+        var fileVer = typeof(AppInfo).Assembly.GetName().Version;
+        Check("程序版本", AppInfo.Version != "0.0.0", $"跨屏键鼠 v{AppInfo.Version}（文件版本 {fileVer?.ToString(3) ?? "?"}）");
+
         int size = Marshal.SizeOf<Native.INPUT>();
         int expected = IntPtr.Size == 8 ? 40 : 28;
         Check("INPUT 结构大小", size == expected, $"{size} 字节，期望 {expected}");

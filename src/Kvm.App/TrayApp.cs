@@ -181,6 +181,7 @@ internal sealed class TrayApp : ApplicationContext
         _miAutoStart.Click += (_, _) => ToggleAutoStart();
         _menu.Items.Add(_miAutoStart);
         _menu.Items.Add(Item("打开日志目录", OpenLogFolder));
+        _menu.Items.Add(new ToolStripMenuItem($"跨屏键鼠 v{AppInfo.Version}（正式版）") { Enabled = false });
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(Item("退出", () => ExitThread()));
 
@@ -968,7 +969,7 @@ internal sealed class TrayApp : ApplicationContext
         _miStatus.Text = status;
         _miToggle.Text = _remote ? "切回本机" : $"接管台式机 ({_cfg.Hotkey})";
 
-        var tip = "LaptopKvm · " + status;
+        var tip = $"跨屏键鼠 v{AppInfo.Version} · " + status;
         _icon.Text = tip.Length <= 63 ? tip : tip[..63];
         SetIcon(color);
     }
