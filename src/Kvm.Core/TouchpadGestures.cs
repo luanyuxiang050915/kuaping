@@ -73,7 +73,15 @@ public sealed class TouchpadGestureEngine
     public const float TapMaxMove = 0.035f;
     public const int TapMaxMs = 320;
     public const float SwipeThreshold = 0.22f;
-    public const float PinchEnterRatio = 1.12f;
+
+    /// <summary>两指主分离轴上的间距相对变化达到该比例才考虑进入缩放（1.2 = 拉开/收拢 20%）。</summary>
+    public const float PinchEnterRatio = 1.2f;
+
+    /// <summary>间距变化必须大于质心累计位移的该倍数，才认定是「真正的一开一合」而不是两指一起滑动时的错位。</summary>
+    public const float PinchDominance = 1.0f;
+
+    /// <summary>两指基准间距太小时（几乎叠在一起）不判定缩放，避免比值失真。</summary>
+    public const float MinPinchRefDist = 0.05f;
 
     private double _scrollGain;
     private double _zoomGain;
@@ -89,8 +97,11 @@ public sealed class TouchpadGestureEngine
     private float _swipeDx;
     private float _swipeDy;
     private bool _zooming;
+    private bool _pinchInit;
+    private bool _pinchAxisX;
     private float _pinchRefDist;
     private float _pinchPrevDist;
+    private float _centroidPath;
     private float _zoomAcc;
     private float _accX;
     private float _accY;
@@ -132,8 +143,11 @@ public sealed class TouchpadGestureEngine
             _swipeDx = 0;
             _swipeDy = 0;
             _zooming = false;
+            _pinchInit = false;
+            _pinchAxisX = true;
             _pinchRefDist = 0;
             _pinchPrevDist = 0;
+            _centroidPath = 0;
             _zoomAcc = 0;
             _accX = 0;
             _accY = 0;
@@ -166,31 +180,52 @@ public sealed class TouchpadGestureEngine
 
     private void HandleTwoFingers(IReadOnlyDictionary<uint, TouchpadPoint> contacts, float dx, float dy, List<TouchpadGesture> events)
     {
+        _centroidPath += MathF.Sqrt(dx * dx + dy * dy);
+
+        // 只在手势开始时定一次「主分离轴」：两指并排 → 看水平间距；两指上下叠放 → 看垂直间距。
+        // 上下滑动时两指难免前后错开（垂直方向错位），旧版用两指欧氏距离会把这种错位算成「捏合」，
+        // 于是滑到一半突然变成 Ctrl+滚轮 → 页面/图标被缩放。按单轴投影后错位不再影响间距。
+        if (!_pinchInit && TryFirstTwo(contacts, out var a, out var b))
+        {
+            _pinchAxisX = MathF.Abs(b.X - a.X) >= MathF.Abs(b.Y - a.Y);
+            if (TryAxisDistance(contacts, _pinchAxisX, out _, out float initPrev) && initPrev >= MinPinchRefDist)
+            {
+                _pinchRefDist = initPrev;
+                _pinchPrevDist = initPrev;
+                _pinchInit = true;
+            }
+        }
+
         bool zoomHandled = false;
 
-        if (TryDistance(contacts, out float dist) && TryPrevDistance(contacts, out float prevDist) && prevDist > 1e-4f)
+        if (_pinchInit && TryAxisDistance(contacts, _pinchAxisX, out float sep, out _))
         {
+            float sepDelta = sep - _pinchPrevDist;
+
             if (!_zooming)
             {
-                if (_pinchRefDist <= 0) _pinchRefDist = prevDist;
-                float rel = dist / _pinchRefDist;
-                if (rel > PinchEnterRatio || rel < 1f / PinchEnterRatio)
+                float disp = MathF.Abs(sep - _pinchRefDist);
+                float rel = disp / _pinchRefDist;
+                // 进入缩放要同时满足：
+                // ① 间距相对基准变化够大（默认 20% 以上）；
+                // ② 间距变化量 > 质心累计位移 —— 真的是一开一合，而不是两指同向滑动。
+                if (rel >= PinchEnterRatio - 1f && disp > _centroidPath * PinchDominance)
                 {
                     _zooming = true;
-                    _pinchPrevDist = prevDist;
                     _accX = 0;
                     _accY = 0;
+                    _zoomAcc = 0;
                 }
             }
 
             if (_zooming)
             {
-                float units = (dist - _pinchPrevDist) / _pinchRefDist * ZoomUnitsPerFullPinch * (float)_zoomGain;
-                _pinchPrevDist = dist;
-                _zoomAcc += units;
+                _zoomAcc += sepDelta / _pinchRefDist * ZoomUnitsPerFullPinch * (float)_zoomGain;
                 EmitSteps(ref _zoomAcc, isZoom: true, events);
                 zoomHandled = true;
             }
+
+            _pinchPrevDist = sep;
         }
 
         if (zoomHandled) return;
@@ -205,6 +240,42 @@ public sealed class TouchpadGestureEngine
         DrainFullSteps(ref _accX, ref wx);
         DrainFullSteps(ref _accY, ref wy);
         if (wx != 0 || wy != 0) events.Add(new ScrollGesture(wx, wy));
+    }
+
+    private static bool TryFirstTwo(IReadOnlyDictionary<uint, TouchpadPoint> c, out TouchpadPoint a, out TouchpadPoint b)
+    {
+        a = default;
+        b = default;
+        int i = 0;
+        foreach (var p in c.Values)
+        {
+            if (i == 0) a = p;
+            else if (i == 1) { b = p; i = 2; break; }
+            i++;
+        }
+        return i >= 2;
+    }
+
+    /// <summary>取两指在指定轴上的当前间距与上一帧间距（按指针 id 配对）。</summary>
+    private bool TryAxisDistance(IReadOnlyDictionary<uint, TouchpadPoint> c, bool axisX, out float nowDist, out float prevDist)
+    {
+        nowDist = 0;
+        prevDist = 0;
+        float n1 = 0, n2 = 0, p1 = 0, p2 = 0;
+        int i = 0;
+        foreach (var kv in c)
+        {
+            if (!_prev.TryGetValue(kv.Key, out var pp)) return false;
+            float nv = axisX ? kv.Value.X : kv.Value.Y;
+            float pv = axisX ? pp.X : pp.Y;
+            if (i == 0) { n1 = nv; p1 = pv; }
+            else if (i == 1) { n2 = nv; p2 = pv; }
+            i++;
+        }
+        if (i < 2) return false;
+        nowDist = MathF.Abs(n2 - n1);
+        prevDist = MathF.Abs(p2 - p1);
+        return true;
     }
 
     private static void EmitSteps(ref float acc, bool isZoom, List<TouchpadGesture> events)
@@ -251,6 +322,11 @@ public sealed class TouchpadGestureEngine
         }
 
         _started = false;
+        _zooming = false;
+        _pinchInit = false;
+        _pinchRefDist = 0;
+        _pinchPrevDist = 0;
+        _centroidPath = 0;
         _prev.Clear();
     }
 
@@ -286,39 +362,6 @@ public sealed class TouchpadGestureEngine
         }
         now = new TouchpadPoint(nx / k, ny / k);
         prev = new TouchpadPoint(px / k, py / k);
-        return true;
-    }
-
-    private bool TryDistance(IReadOnlyDictionary<uint, TouchpadPoint> c, out float dist)
-    {
-        float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-        int i = 0;
-        foreach (var p in c.Values)
-        {
-            if (i == 0) { x1 = p.X; y1 = p.Y; }
-            else if (i == 1) { x2 = p.X; y2 = p.Y; }
-            i++;
-        }
-        dist = 0;
-        if (i < 2) return false;
-        dist = MathF.Sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
-        return true;
-    }
-
-    private bool TryPrevDistance(IReadOnlyDictionary<uint, TouchpadPoint> c, out float dist)
-    {
-        dist = 0;
-        float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-        int i = 0;
-        foreach (var id in c.Keys)
-        {
-            if (!_prev.TryGetValue(id, out var p)) return false;
-            if (i == 0) { x1 = p.X; y1 = p.Y; }
-            else if (i == 1) { x2 = p.X; y2 = p.Y; }
-            i++;
-        }
-        if (i < 2) return false;
-        dist = MathF.Sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
         return true;
     }
 

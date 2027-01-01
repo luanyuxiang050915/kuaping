@@ -28,6 +28,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ToolStripMenuItem _miFileAutoSync = new();
     private readonly ToolStripMenuItem _miEdgeSwitch = new();
     private readonly ToolStripMenuItem _miNaturalScroll = new();
+    private readonly ToolStripMenuItem _miPinchZoom = new();
     private readonly ToolStripMenuItem _miSendFile = new();
     private readonly ToolStripMenuItem _miAutoStart = new();
 
@@ -172,6 +173,9 @@ internal sealed class TrayApp : ApplicationContext
             _miNaturalScroll.Text = "触控板自然滚动";
             _miNaturalScroll.Click += (_, _) => ToggleNaturalScroll();
             _menu.Items.Add(_miNaturalScroll);
+            _miPinchZoom.Text = "触控板双指缩放（Ctrl+滚轮）";
+            _miPinchZoom.Click += (_, _) => TogglePinchZoom();
+            _menu.Items.Add(_miPinchZoom);
         }
         _miAutoStart.Text = "开机自启";
         _miAutoStart.Click += (_, _) => ToggleAutoStart();
@@ -187,6 +191,7 @@ internal sealed class TrayApp : ApplicationContext
             _miFileAutoSync.Checked = _cfg.FileAutoSync;
             _miEdgeSwitch.Checked = _cfg.EdgeSwitch;
             _miNaturalScroll.Checked = _cfg.TouchpadNaturalScroll;
+            _miPinchZoom.Checked = _cfg.TouchpadPinchZoom;
             _miSendFile.Enabled = _isDesktop ? (_server?.HasClient ?? false) : (_client is { IsConnected: true });
         };
     }
@@ -641,7 +646,7 @@ internal sealed class TrayApp : ApplicationContext
                 break;
 
             case ZoomGesture z:
-                if (z.WheelDelta != 0)
+                if (z.WheelDelta != 0 && _cfg.TouchpadPinchZoom)
                 {
                     // 缩放 = Ctrl + 滚轮
                     sender.EnqueueKey(new KeyEvent(true, false, 0xA2, 0x1D));
@@ -702,6 +707,14 @@ internal sealed class TrayApp : ApplicationContext
         _touchpadEngine?.Configure(_cfg.TouchpadScrollGain, 1.0, _cfg.TouchpadNaturalScroll);
         Notify(_cfg.TouchpadNaturalScroll ? "已开启触控板自然滚动" : "已关闭触控板自然滚动（传统方向）",
             _cfg.TouchpadNaturalScroll ? "双指上下滑动时内容跟手移动" : "双指上滑 = 页面向下滚动");
+    }
+
+    private void TogglePinchZoom()
+    {
+        _cfg.TouchpadPinchZoom = !_cfg.TouchpadPinchZoom;
+        SaveConfig();
+        Notify(_cfg.TouchpadPinchZoom ? "已开启双指缩放" : "已关闭双指缩放",
+            _cfg.TouchpadPinchZoom ? "双指捏合/张开 = Ctrl+滚轮" : "双指只滚动，不再发送 Ctrl+滚轮");
     }
 
     // ---------------- 文件传输 ----------------

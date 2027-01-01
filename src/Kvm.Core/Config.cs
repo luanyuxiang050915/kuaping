@@ -39,6 +39,9 @@ public sealed class KvmConfig
     // 触控板手势：滚动灵敏度倍数；自然滚动（内容跟手）默认关，可在托盘菜单切换
     public double TouchpadScrollGain { get; set; } = 1.0;
     public bool TouchpadNaturalScroll { get; set; }
+
+    // 双指捏合/张开 → Ctrl+滚轮 缩放；觉得容易误触发可在托盘菜单关掉
+    public bool TouchpadPinchZoom { get; set; } = true;
 }
 
 public sealed class ConfigStore

@@ -651,6 +651,99 @@ public static class Tests
         return Task.CompletedTask;
     }
 
+    /// <summary>两指并排上下滑、但两指前后错开（错位 7%）时，不能把错位当成捏合 → 不能出现 Ctrl+滚轮缩放。</summary>
+    public static Task Touchpad_Vertical_Swipe_Stagger_Does_Not_Zoom()
+    {
+        var eng = new TouchpadGestureEngine(1.0, 1.0, false);
+        long now = 1000;
+        int scroll = 0;
+        var zooms = new List<int>();
+        const int steps = 16;
+        for (int i = 0; i <= steps; i++)
+        {
+            float t = (float)i / steps;
+            float y = 0.65f - 0.25f * t;   // 两指一起向上滑 25% 触控板
+            float stagger = 0.07f * t;     // 后一根手指越落越靠下
+            now += 16;
+            foreach (var g in eng.Update(Contacts((1, 0.44f, y), (2, 0.56f, y + stagger)), now))
+            {
+                if (g is ScrollGesture s) scroll += s.WheelY;
+                else if (g is ZoomGesture z) zooms.Add(z.WheelDelta);
+            }
+        }
+        now += 16;
+        foreach (var g in eng.Update(Contacts(), now))
+        {
+            if (g is ScrollGesture s) scroll += s.WheelY;
+            else if (g is ZoomGesture z) zooms.Add(z.WheelDelta);
+        }
+
+        Check.True(zooms.Count == 0, $"两指错位上下滑不应触发缩放（实际 {zooms.Count} 次）");
+        Check.True(scroll > 0, $"两指错位上下滑仍应正常滚动（实际滚轮 {scroll}）");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>真的捏合（间距拉开、质心只有一点点漂移）仍应识别为缩放。</summary>
+    public static Task Touchpad_Pinch_With_Slight_Drift_Still_Zooms()
+    {
+        var eng = new TouchpadGestureEngine(1.0, 1.0, false);
+        long now = 1000;
+        int zoom = 0;
+        bool scrollSeen = false;
+        const int steps = 20;
+        for (int i = 0; i <= steps; i++)
+        {
+            float t = (float)i / steps;
+            float half = 0.1f + 0.15f * t;  // 间距 0.2 → 0.5
+            float drift = 0.02f * t;        // 两指整体轻微上漂 2%
+            now += 16;
+            foreach (var g in eng.Update(Contacts((1, 0.5f - half, 0.5f - drift), (2, 0.5f + half, 0.5f - drift)), now))
+            {
+                if (g is ZoomGesture z) zoom += z.WheelDelta;
+                if (g is ScrollGesture) scrollSeen = true;
+            }
+        }
+        now += 16;
+        foreach (var g in eng.Update(Contacts(), now))
+            if (g is ZoomGesture z) zoom += z.WheelDelta;
+
+        Check.True(zoom > 0, $"带轻微漂移的张开仍应缩放（实际 {zoom}）");
+        Check.True(!scrollSeen, "缩放过程中不应同时产生滚动");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>两指上下叠放（垂直分离轴）上下滑，同样不能误判为缩放。</summary>
+    public static Task Touchpad_Stacked_Fingers_Swipe_Does_Not_Zoom()
+    {
+        var eng = new TouchpadGestureEngine(1.0, 1.0, false);
+        long now = 1000;
+        int scroll = 0;
+        var zooms = new List<int>();
+        const int steps = 16;
+        for (int i = 0; i <= steps; i++)
+        {
+            float t = (float)i / steps;
+            float y = 0.7f - 0.3f * t;
+            // 上下叠放的两指：上面一根比下面一根多走一点点（垂直间距变化 4%）
+            now += 16;
+            foreach (var g in eng.Update(Contacts((1, 0.5f, y), (2, 0.5f, y + 0.14f + 0.04f * t)), now))
+            {
+                if (g is ScrollGesture s) scroll += s.WheelY;
+                else if (g is ZoomGesture z) zooms.Add(z.WheelDelta);
+            }
+        }
+        now += 16;
+        foreach (var g in eng.Update(Contacts(), now))
+        {
+            if (g is ScrollGesture s) scroll += s.WheelY;
+            else if (g is ZoomGesture z) zooms.Add(z.WheelDelta);
+        }
+
+        Check.True(zooms.Count == 0, $"上下叠放两指滑动不应触发缩放（实际 {zooms.Count} 次）");
+        Check.True(scroll > 0, $"上下叠放两指滑动应正常滚动（实际滚轮 {scroll}）");
+        return Task.CompletedTask;
+    }
+
     public static Task Touchpad_Tap_And_ThreeFinger_Swipe()
     {
         // 双指轻触 → TapGesture(2)
