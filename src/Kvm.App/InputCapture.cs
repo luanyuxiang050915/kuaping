@@ -23,11 +23,15 @@ internal sealed class InputCapture : IDisposable
     private volatile bool _disposed;
     private volatile int _anchorX;
     private volatile int _anchorY;
+    private volatile int _edgeEnter = -1; // -1 = 不检测；否则为 (int)ScreenEdge
+    private int _screenW;
+    private int _screenH;
     private int _savedX;
     private int _savedY;
     private bool _cursorHidden;
 
     public event Action? ToggleRequested;
+    public event Action? EdgeEnterRequested;
     public event Action<KeyEvent>? KeyCaptured;
     public event Action<short, short>? MoveCaptured;
     public event Action<MouseButtonId, bool>? ButtonCaptured;
@@ -56,14 +60,33 @@ internal sealed class InputCapture : IDisposable
 
     public void UpdateHotkey(HotkeyDef def) => _hotkey = new HotkeyStateMachine(def);
 
+    /// <summary>本机模式下检测「光标顶到哪条边就进入远程控制」；null 表示关闭。</summary>
+    public void SetEdgeEnter(string? edgeName)
+    {
+        var e = ScreenEdges.ParseOrNull(edgeName);
+        _edgeEnter = e is null ? -1 : (int)e.Value;
+    }
+
+    /// <summary>把本机光标放到指定屏幕边缘中点（向内缩进几像素，避免立刻反向穿越）。</summary>
+    public void PlaceCursorAtEdge(string edgeName)
+    {
+        if (!ScreenEdges.TryParse(edgeName, out var edge)) return;
+        int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+        var (x, y) = ScreenEdges.InsetPoint(edge, w, h);
+        Native.SetCursorPos(x, y);
+    }
+
     public void SetRemoteMode(bool on)
     {
         if (on == _remote) return;
 
         if (on)
         {
-            _anchorX = Native.GetSystemMetrics(Native.SM_CXSCREEN) / 2;
-            _anchorY = Native.GetSystemMetrics(Native.SM_CYSCREEN) / 2;
+            _screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+            _screenH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+            _anchorX = _screenW / 2;
+            _anchorY = _screenH / 2;
             Native.GetCursorPos(out var cur);
             _savedX = cur.X;
             _savedY = cur.Y;
@@ -96,6 +119,8 @@ internal sealed class InputCapture : IDisposable
     private void HookThread()
     {
         _threadId = Native.GetCurrentThreadId();
+        _screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        _screenH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
         _kbProc = KeyboardProc;
         _msProc = MouseProc;
 
@@ -169,15 +194,25 @@ internal sealed class InputCapture : IDisposable
 
     private IntPtr MouseProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && _remote)
+        if (nCode >= 0)
         {
             var info = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
-            // 远程模式下连「注入」的鼠标事件也一并接管：
-            // 触控板的双指滚动、双指缩放（Ctrl+滚轮）、双指轻触（右键）、三指轻触（中键）
-            // 都由系统触控板栈合成为带 LLMHF_INJECTED 标记的鼠标事件，不接管就会在笔记本本地生效。
-            // 控制端自身从不注入鼠标事件（只有进入远程模式时注入修饰键抬起），因此不存在回环。
+            int msg = unchecked((int)wParam.ToInt64());
+
+            if (_remote)
             {
-                int msg = unchecked((int)wParam.ToInt64());
+                bool injected = (info.flags & Native.LLMHF_INJECTED) != 0;
+
+                // 触控板手势已由 TouchpadOverlay + 手势引擎处理时，若钩子还看到同一手势合成的滚轮/右键/中键就吞掉，避免重复。
+                // 左键不吞：单指轻触/按压仍由系统正常合成左键，交给下面原样转发。
+                if (injected && TouchpadActivity.IsRecent(300) &&
+                    (msg == Native.WM_MOUSEWHEEL || msg == Native.WM_MOUSEHWHEEL ||
+                     msg == Native.WM_RBUTTONDOWN || msg == Native.WM_RBUTTONUP ||
+                     msg == Native.WM_MBUTTONDOWN || msg == Native.WM_MBUTTONUP))
+                    return (IntPtr)1;
+
+                // 远程模式下连「注入」的鼠标事件也一并接管（系统/触控板合成的滚轮、点击带 LLMHF_INJECTED 标记）。
+                // 控制端自身从不注入鼠标事件（只有进入远程模式时注入修饰键抬起），因此不存在回环。
                 switch (msg)
                 {
                     case Native.WM_MOUSEMOVE:
@@ -217,12 +252,24 @@ internal sealed class InputCapture : IDisposable
                         return (IntPtr)1;
                 }
             }
+            else
+            {
+                // 本机模式：光标顶到设定边缘（默认屏幕上边缘）时进入远程控制
+                int edge = _edgeEnter;
+                if (edge >= 0 && msg == Native.WM_MOUSEMOVE &&
+                    ScreenEdges.IsAtEdge((ScreenEdge)edge, info.pt.X, info.pt.Y, _screenW, _screenH))
+                {
+                    try { EdgeEnterRequested?.Invoke(); } catch { }
+                    return (IntPtr)1;
+                }
+            }
         }
         return Native.CallNextHookEx(_msHook, nCode, wParam, lParam);
     }
 
     private void RaiseButton(MouseButtonId button, bool down)
     {
+        if (_remote) TouchpadActivity.MarkButton();
         try { ButtonCaptured?.Invoke(button, down); } catch { }
     }
 

@@ -63,6 +63,12 @@ public sealed class PairingFailedException : KvmProtocolException
     public PairingFailedException() : base("配对码错误或已过期") { }
 }
 
+/// <summary>台式机端在确认框里拒绝了本次配对请求（配对码本身可能仍然有效）。</summary>
+public sealed class PairingRejectedException : KvmProtocolException
+{
+    public PairingRejectedException() : base("台式机拒绝了配对请求") { }
+}
+
 /// <summary>已配对但密钥不匹配（对方重置过配对）。</summary>
 public sealed class AuthenticationFailedException : KvmProtocolException
 {

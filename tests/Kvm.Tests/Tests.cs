@@ -343,12 +343,12 @@ public static class Tests
         public RecordingSink Sink = null!;
         public DesktopServer Server = null!;
 
-        public static ServerFixture Create()
+        public static ServerFixture Create(string? receiveDirectory = null)
         {
             var store = new ConfigStore(Path.Combine(Path.GetTempPath(), "kvmtest-" + Guid.NewGuid().ToString("N")));
             var cfg = new KvmConfig { Role = "desktop", TcpPort = Net.FreeTcpPort(), MachineName = "DESKTOP-TEST" };
             var sink = new RecordingSink();
-            var server = new DesktopServer(cfg, sink, () => store.Save(cfg));
+            var server = new DesktopServer(cfg, sink, () => store.Save(cfg), receiveDirectory);
             server.Start();
             return new ServerFixture { Store = store, Cfg = cfg, Sink = sink, Server = server };
         }
@@ -550,5 +550,380 @@ public static class Tests
 
         await res.Client.DisposeAsync();
         await Check.WaitUntil(() => !f.Server.HasClient, "断开后服务端清理会话");
+    }
+
+    // ---------------- 屏幕边缘穿越 ----------------
+
+    public static Task ScreenEdges_Parse_And_Detect()
+    {
+        Check.True(ScreenEdges.TryParse("top", out var e1) && e1 == ScreenEdge.Top, "解析 top");
+        Check.True(ScreenEdges.TryParse("BOTTOM", out var e2) && e2 == ScreenEdge.Bottom, "解析大小写不敏感");
+        Check.True(ScreenEdges.TryParse(" left ", out var e3) && e3 == ScreenEdge.Left, "解析带空格");
+        Check.True(ScreenEdges.ParseOrNull("right") == ScreenEdge.Right, "ParseOrNull right");
+        Check.True(ScreenEdges.ParseOrNull("nope") is null, "非法边缘返回 null");
+        Check.True(ScreenEdges.ParseOrNull(null) is null, "null 返回 null");
+        Check.True(ScreenEdges.ParseOrNull("  ") is null, "空白返回 null");
+        Check.Equal("bottom", ScreenEdges.ToName(ScreenEdge.Bottom), "ToName");
+
+        const int w = 1920, h = 1080;
+        Check.True(ScreenEdges.IsAtEdge(ScreenEdge.Top, 500, 0, w, h), "y=0 在顶边");
+        Check.True(!ScreenEdges.IsAtEdge(ScreenEdge.Top, 500, 1, w, h), "y=1 不在顶边");
+        Check.True(ScreenEdges.IsAtEdge(ScreenEdge.Bottom, 500, h - 1, w, h), "底边");
+        Check.True(!ScreenEdges.IsAtEdge(ScreenEdge.Bottom, 500, h - 2, w, h), "底边内侧不触发");
+        Check.True(ScreenEdges.IsAtEdge(ScreenEdge.Left, 0, 500, w, h), "左边");
+        Check.True(ScreenEdges.IsAtEdge(ScreenEdge.Right, w - 1, 500, w, h), "右边");
+        Check.True(!ScreenEdges.IsAtEdge(ScreenEdge.Top, 500, 0, 0, 0), "尺寸为 0 时不触发");
+
+        Check.Equal((960, 6), ScreenEdges.InsetPoint(ScreenEdge.Top, w, h), "顶边落点向内缩进");
+        Check.Equal((960, h - 1 - 6), ScreenEdges.InsetPoint(ScreenEdge.Bottom, w, h), "底边落点向内缩进");
+        Check.Equal((6, 540), ScreenEdges.InsetPoint(ScreenEdge.Left, w, h), "左边落点向内缩进");
+        Check.Equal((w - 1 - 6, 540), ScreenEdges.InsetPoint(ScreenEdge.Right, w, h), "右边落点向内缩进");
+        Check.True(!ScreenEdges.IsAtEdge(ScreenEdge.Top, 960, ScreenEdges.InsetPoint(ScreenEdge.Top, w, h).Y, w, h), "落点不在边上");
+        return Task.CompletedTask;
+    }
+
+    // ---------------- 触控板手势引擎 ----------------
+
+    private static Dictionary<uint, TouchpadPoint> Contacts(params (uint Id, float X, float Y)[] pts)
+    {
+        var d = new Dictionary<uint, TouchpadPoint>();
+        foreach (var p in pts) d[p.Id] = new TouchpadPoint(p.X, p.Y);
+        return d;
+    }
+
+    public static Task Touchpad_TwoFinger_Scroll_Direction()
+    {
+        static int RunScroll(bool natural, float totalDy)
+        {
+            var eng = new TouchpadGestureEngine(1.0, 1.0, natural);
+            long now = 1000;
+            int total = 0;
+            const int steps = 10;
+            for (int i = 0; i <= steps; i++)
+            {
+                float y = 0.5f + totalDy * i / steps;
+                now += 16;
+                foreach (var g in eng.Update(Contacts((1, 0.4f, y), (2, 0.6f, y)), now))
+                    if (g is ScrollGesture s) total += s.WheelY;
+            }
+            now += 16;
+            foreach (var g in eng.Update(Contacts(), now))
+                if (g is ScrollGesture s) total += s.WheelY;
+            return total;
+        }
+
+        int up = RunScroll(false, -0.15f); // 两指上滑
+        Check.True(up > 0, $"传统方向：两指上滑应产生正滚轮（实际 {up}）");
+        Check.True(up >= 240 && up <= 480, $"上滑 15% 触控板约 360 单位（实际 {up}）");
+
+        int down = RunScroll(false, 0.15f);
+        Check.True(down < 0, $"传统方向：两指下滑应产生负滚轮（实际 {down}）");
+        Check.True(Math.Abs(down + up) <= 120, "上下滑滚轮量应对称");
+
+        int natural = RunScroll(true, -0.15f);
+        Check.True(natural < 0, $"自然滚动：两指上滑应产生负滚轮（实际 {natural}）");
+        Check.True(Math.Abs(natural + up) <= 120, "自然滚动与传统方向大小相同、方向相反");
+        return Task.CompletedTask;
+    }
+
+    public static Task Touchpad_Pinch_Zoom()
+    {
+        var eng = new TouchpadGestureEngine(1.0, 1.0, false);
+        long now = 1000;
+        int zoom = 0;
+        bool scrollSeen = false;
+        for (int i = 0; i <= 20; i++)
+        {
+            float half = 0.1f + 0.15f * i / 20f; // 间距 0.2 → 0.5
+            now += 16;
+            foreach (var g in eng.Update(Contacts((1, 0.5f - half, 0.5f), (2, 0.5f + half, 0.5f)), now))
+            {
+                if (g is ZoomGesture z) zoom += z.WheelDelta;
+                if (g is ScrollGesture) scrollSeen = true;
+            }
+        }
+        now += 16;
+        foreach (var g in eng.Update(Contacts(), now))
+            if (g is ZoomGesture z) zoom += z.WheelDelta;
+
+        Check.True(zoom > 0, $"双指张开放大应产生正缩放滚轮（实际 {zoom}）");
+        Check.True(!scrollSeen, "缩放过程中不应同时产生滚动");
+        return Task.CompletedTask;
+    }
+
+    public static Task Touchpad_Tap_And_ThreeFinger_Swipe()
+    {
+        // 双指轻触 → TapGesture(2)
+        var eng = new TouchpadGestureEngine();
+        long now = 1000;
+        var all = new List<TouchpadGesture>();
+        for (int i = 0; i < 4; i++)
+        {
+            now += 16;
+            all.AddRange(eng.Update(Contacts((1, 0.4f, 0.5f), (2, 0.6f, 0.5f)), now));
+        }
+        now += 16;
+        all.AddRange(eng.Update(Contacts(), now));
+        Check.True(all.OfType<TapGesture>().Any(t => t.Fingers == 2), "双指轻触应识别为 TapGesture(2)");
+        Check.True(!all.OfType<SwipeGesture>().Any(), "轻触不应识别成滑动");
+
+        // 三指上滑 → SwipeGesture(Up)
+        var up = RunThreeFingerSwipe(0f, -0.3f);
+        Check.True(up.OfType<SwipeGesture>().Any(s => s.Direction == SwipeDirection.Up), "三指上滑应识别为 SwipeGesture(Up)");
+
+        // 三指下滑 → SwipeGesture(Down)
+        var down = RunThreeFingerSwipe(0f, 0.3f);
+        Check.True(down.OfType<SwipeGesture>().Any(s => s.Direction == SwipeDirection.Down), "三指下滑应识别为 SwipeGesture(Down)");
+
+        // 三指左滑 → SwipeGesture(Left)
+        var left = RunThreeFingerSwipe(-0.3f, 0f);
+        Check.True(left.OfType<SwipeGesture>().Any(s => s.Direction == SwipeDirection.Left), "三指左滑应识别为 SwipeGesture(Left)");
+
+        // 三指右滑 → SwipeGesture(Right)
+        var right = RunThreeFingerSwipe(0.3f, 0f);
+        Check.True(right.OfType<SwipeGesture>().Any(s => s.Direction == SwipeDirection.Right), "三指右滑应识别为 SwipeGesture(Right)");
+        return Task.CompletedTask;
+    }
+
+    private static List<TouchpadGesture> RunThreeFingerSwipe(float totalDx, float totalDy)
+    {
+        var eng = new TouchpadGestureEngine();
+        long now = 1000;
+        var all = new List<TouchpadGesture>();
+        const int steps = 12;
+        for (int i = 0; i <= steps; i++)
+        {
+            float dx = totalDx * i / steps;
+            float dy = totalDy * i / steps;
+            now += 30;
+            all.AddRange(eng.Update(Contacts(
+                (1, 0.3f + dx, 0.5f + dy),
+                (2, 0.5f + dx, 0.5f + dy),
+                (3, 0.7f + dx, 0.5f + dy)), now));
+        }
+        now += 30;
+        all.AddRange(eng.Update(Contacts(), now));
+        return all;
+    }
+
+    public static Task TouchpadActivity_Marks_Recent_Input()
+    {
+        TouchpadActivity.Clear();
+        Check.True(!TouchpadActivity.IsRecent(), "清除后指针不活跃");
+        Check.True(!TouchpadActivity.IsButtonRecent(), "清除后按键不活跃");
+
+        TouchpadActivity.Mark();
+        Check.True(TouchpadActivity.IsRecent(250), "标记后 250ms 内指针活跃");
+        TouchpadActivity.MarkButton();
+        Check.True(TouchpadActivity.IsButtonRecent(200), "标记后 200ms 内按键活跃");
+
+        TouchpadActivity.Clear();
+        Check.True(!TouchpadActivity.IsRecent() && !TouchpadActivity.IsButtonRecent(), "再次清除后均不活跃");
+        return Task.CompletedTask;
+    }
+
+    // ---------------- 文件传输与边缘穿越帧 ----------------
+
+    public static Task Frame_File_And_Edge_Roundtrip()
+    {
+        var buf = new byte[1024];
+        int n = Frames.WriteFileBegin(buf, "报告 2026.pdf", 123456789L);
+        Check.Equal((byte)MessageType.FileBegin, buf[4], "FileBegin 类型");
+        Check.Equal(n - 4, BinaryPrimitives.ReadInt32LittleEndian(buf), "FileBegin 长度字段 = 1 + 负载");
+        Frames.ReadFileBegin(buf.AsSpan(5, n - 5), out var name, out var size);
+        Check.Equal("报告 2026.pdf", name, "文件名往返（UTF8 中文）");
+        Check.Equal(123456789L, size, "文件大小往返");
+
+        n = Frames.WriteFileChunkHeader(buf, 4096);
+        Check.Equal(5 + 4096, n, "FileChunk 帧长 = 头 + 数据");
+        Check.Equal(4097, BinaryPrimitives.ReadInt32LittleEndian(buf), "FileChunk 长度字段 = 1 + 数据长度");
+        Check.Equal((byte)MessageType.FileChunk, buf[4], "FileChunk 类型");
+
+        n = Frames.WriteFileEnd(buf);
+        Check.Equal(5, n, "FileEnd 帧长");
+        Check.Equal((byte)MessageType.FileEnd, buf[4], "FileEnd 类型");
+
+        n = Frames.WriteEdgeCross(buf, 1);
+        Check.Equal(6, n, "EdgeCross 帧长");
+        Check.Equal((byte)MessageType.EdgeCross, buf[4], "EdgeCross 类型");
+        Check.Equal((byte)1, Frames.ReadEdgeCross(buf.AsSpan(5, n - 5)), "EdgeCross 往返");
+        return Task.CompletedTask;
+    }
+
+    public static Task FileReceiver_Abort_And_Sanitize()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "kvmrecv-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var r = new FileReceiver(dir))
+            {
+                r.Begin("a.bin", 100);
+                r.Chunk(new byte[40]);
+                Check.True(r.IsReceiving, "接收中");
+                r.Abort();
+                Check.True(!r.IsReceiving, "中止后不再接收");
+                Check.True(!Directory.EnumerateFiles(dir).Any(), "中止后不留 .part 半成品");
+            }
+
+            using (var r = new FileReceiver(dir))
+            {
+                string? got = null;
+                r.FileCompleted += p => got = p;
+                r.Begin("../evil/名字?.txt", 10);
+                r.Chunk(new byte[5]);
+                r.End();
+                Check.True(got is null, "字节数不足不应完成");
+                Check.True(!Directory.EnumerateFiles(dir).Any(), "不完整文件应删除");
+            }
+
+            using (var r = new FileReceiver(dir))
+            {
+                string? got = null;
+                r.FileCompleted += p => got = p;
+                r.Begin("..\\..\\目录/合法名?.txt", 3);
+                r.Chunk(new byte[] { 1, 2, 3 });
+                r.End();
+                Check.True(got != null && Path.GetFileName(got) == "合法名_.txt", "净化路径与非法字符");
+                Check.Equal(3L, new FileInfo(got!).Length, "文件长度");
+            }
+
+            // 重名自动加 (1)
+            using (var r = new FileReceiver(dir))
+            {
+                string? got = null;
+                r.FileCompleted += p => got = p;
+                r.Begin("合法名_.txt", 1);
+                r.Chunk(new byte[] { 9 });
+                r.End();
+                Check.Equal("合法名_ (1).txt", Path.GetFileName(got), "重名自动加序号");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        return Task.CompletedTask;
+    }
+
+    public static async Task Integration_File_Transfer_Both_Directions()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "kvmfiles-" + Guid.NewGuid().ToString("N"));
+        string serverDir = Path.Combine(dir, "desktop");
+        string clientDir = Path.Combine(dir, "laptop");
+        Directory.CreateDirectory(dir);
+        string src = Path.Combine(dir, "源文件.txt");
+        var content = new byte[700 * 1024]; // 超过 2 个 256KB 分块
+        new Random(42).NextBytes(content);
+        await File.WriteAllBytesAsync(src, content);
+
+        try
+        {
+            await using var f = ServerFixture.Create(serverDir);
+            string pin = f.Server.EnsurePin();
+            var res = await KvmClient.ConnectAsync("127.0.0.1", f.Cfg.TcpPort, "LAPTOP-TEST", null, pin,
+                CancellationToken.None, clientDir);
+
+            var serverGot = new List<string>();
+            f.Server.FileReceived += p => { lock (serverGot) serverGot.Add(p); };
+            var clientGot = new List<string>();
+            res.Client.FileReceived += p => { lock (clientGot) clientGot.Add(p); };
+
+            // 笔记本 → 台式机
+            Check.True(await res.Client.SendFileAsync(src), "笔记本发送文件成功");
+            await Check.WaitUntil(() => { lock (serverGot) return serverGot.Count >= 1; }, "台式机收到文件");
+            string p1;
+            lock (serverGot) p1 = serverGot[0];
+            Check.Equal("源文件.txt", Path.GetFileName(p1), "文件名保留");
+            Check.Equal(serverDir, Path.GetDirectoryName(p1), "保存到指定目录");
+            Check.True((await File.ReadAllBytesAsync(p1)).SequenceEqual(content), "笔记本→台式机 内容一致");
+            Check.True(!File.Exists(p1 + ".part"), "完成后不留 .part");
+
+            // 同名再发一次 → 自动改名
+            Check.True(await res.Client.SendFileAsync(src), "再次发送成功");
+            await Check.WaitUntil(() => { lock (serverGot) return serverGot.Count >= 2; }, "台式机收到第二个文件");
+            string p2;
+            lock (serverGot) p2 = serverGot[1];
+            Check.Equal("源文件 (1).txt", Path.GetFileName(p2), "重名自动加序号");
+
+            // 台式机 → 笔记本
+            Check.True(await f.Server.SendFileAsync(src), "台式机发送文件成功");
+            await Check.WaitUntil(() => { lock (clientGot) return clientGot.Count >= 1; }, "笔记本收到文件");
+            string p3;
+            lock (clientGot) p3 = clientGot[0];
+            Check.Equal("源文件.txt", Path.GetFileName(p3), "笔记本端文件名");
+            Check.True((await File.ReadAllBytesAsync(p3)).SequenceEqual(content), "台式机→笔记本 内容一致");
+
+            // 传输后连接仍可用：输入帧照常送达
+            using (var sender = new InputSender(res.Client))
+            {
+                sender.EnqueueKey(new KeyEvent(true, false, 0x41, 0x1E));
+                await Check.WaitUntil(() => f.Sink.Snapshot().Any(x => x is KeyEvent), "文件传输后输入帧仍送达");
+            }
+
+            await res.Client.DisposeAsync();
+            await Check.WaitUntil(() => !f.Server.HasClient, "断开后服务端清理会话");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    public static async Task Integration_EdgeCross_Both_Directions()
+    {
+        await using var f = ServerFixture.Create();
+        string pin = f.Server.EnsurePin();
+        var res = await KvmClient.ConnectAsync("127.0.0.1", f.Cfg.TcpPort, "LAPTOP-TEST", null, pin, CancellationToken.None);
+
+        var serverEdges = new List<byte>();
+        f.Server.EdgeCrossed += d => { lock (serverEdges) serverEdges.Add(d); };
+        var clientEdges = new List<byte>();
+        res.Client.EdgeCrossed += d => { lock (clientEdges) clientEdges.Add(d); };
+
+        using (var sender = new InputSender(res.Client))
+        {
+            sender.EnqueueEdgeCross(0);
+            await Check.WaitUntil(() => { lock (serverEdges) return serverEdges.Count >= 1; }, "台式机收到 EdgeCross(0)");
+        }
+        lock (serverEdges) Check.Equal((byte)0, serverEdges[0], "进入方向为 0");
+
+        Check.True(await f.Server.SendEdgeCrossAsync(1), "台式机发送 EdgeCross(1)");
+        await Check.WaitUntil(() => { lock (clientEdges) return clientEdges.Count >= 1; }, "笔记本收到 EdgeCross(1)");
+        lock (clientEdges) Check.Equal((byte)1, clientEdges[0], "返回方向为 1");
+
+        await res.Client.DisposeAsync();
+        await Check.WaitUntil(() => !f.Server.HasClient, "断开后清理会话");
+    }
+
+    // ---------------- 配对确认 ----------------
+
+    public static async Task Integration_Pairing_Confirmation()
+    {
+        await using var f = ServerFixture.Create();
+        string pin = f.Server.EnsurePin();
+        string? seenName = null, seenIp = null, seenPin = null;
+        f.Server.ConfirmPairing = (name, ip, p) =>
+        {
+            seenName = name;
+            seenIp = ip;
+            seenPin = p;
+            return false;
+        };
+
+        await Check.ThrowsAsync<PairingRejectedException>(
+            () => KvmClient.ConnectAsync("127.0.0.1", f.Cfg.TcpPort, "LAPTOP-NEW", null, pin, CancellationToken.None),
+            "被拒绝的配对请求应失败");
+        Check.Equal("LAPTOP-NEW", seenName, "回调收到笔记本名称");
+        Check.Equal("127.0.0.1", seenIp, "回调收到来源 IP");
+        Check.Equal(pin, seenPin, "回调收到当前配对码");
+        Check.True(!f.Server.IsPaired, "拒绝后不应配对");
+        Check.True(f.Cfg.PairKey is null, "拒绝后不保存密钥");
+
+        // 拒绝不应消耗配对码：改为允许后应能正常配对
+        f.Server.ConfirmPairing = (_, _, _) => true;
+        var res = await KvmClient.ConnectAsync("127.0.0.1", f.Cfg.TcpPort, "LAPTOP-NEW", null, pin, CancellationToken.None);
+        Check.True(res.NewlyPaired, "允许后应配对成功");
+        await res.Client.DisposeAsync();
+        await Check.WaitUntil(() => !f.Server.HasClient, "断开后清理会话");
     }
 }

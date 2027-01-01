@@ -20,6 +20,8 @@ public sealed class DesktopServer : IAsyncDisposable
     private int _pinFailures;
     private int _disposed;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly SemaphoreSlim _fileSendLock = new(1, 1);
+    private readonly FileReceiver _files;
     private NetworkStream? _activeStream;
 
     public event Action<string>? ClientConnected;
@@ -27,6 +29,11 @@ public sealed class DesktopServer : IAsyncDisposable
     public event Action<string>? PinChanged;
     public event Action<bool>? ControlStateChanged;
     public event Action<ClipboardFormat, byte[]>? ClipboardReceived;
+    public event Action<string>? FileReceived;
+    public event Action<byte>? EdgeCrossed;
+
+    /// <summary>新的笔记本请求配对时的确认回调（笔记本名称、对方 IP、当前配对码），返回是否允许。null 表示直接允许。</summary>
+    public Func<string, string, string, bool>? ConfirmPairing { get; set; }
 
     public bool IsPaired => _cfg.PairKey is { Length: Handshake.KeySize };
     public bool HasClient => Volatile.Read(ref _clients) > 0;
@@ -37,12 +44,17 @@ public sealed class DesktopServer : IAsyncDisposable
         get { lock (_pinLock) return _cfg.PairPinExpiresUtc; }
     }
 
-    public DesktopServer(KvmConfig cfg, IInputSink sink, Action save)
+    public DesktopServer(KvmConfig cfg, IInputSink sink, Action save, string? receiveDirectory = null)
     {
         _cfg = cfg;
         _sink = sink;
         _save = save;
         _listener = new TcpListener(IPAddress.Any, cfg.TcpPort);
+        _files = new FileReceiver(receiveDirectory);
+        _files.FileCompleted += path =>
+        {
+            try { FileReceived?.Invoke(path); } catch { }
+        };
     }
 
     public void Start()
@@ -159,6 +171,23 @@ public sealed class DesktopServer : IAsyncDisposable
                 byte[] salt;
                 lock (_pinLock) { salt = _cfg.PairSalt!; }
 
+                // 新的笔记本请求配对：先在台式机上确认（显示设备名、IP 和配对码），拒绝则不透露盐值
+                var confirm = ConfirmPairing;
+                if (confirm != null)
+                {
+                    string remoteIp = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "?";
+                    handshakeCts.CancelAfter(TimeSpan.FromSeconds(60)); // 等用户在台式机上点确认
+                    bool allowed;
+                    try { allowed = confirm(clientName, remoteIp, pin); }
+                    catch { allowed = false; }
+                    handshakeCts.CancelAfter(TimeSpan.FromSeconds(8));
+                    if (!allowed)
+                    {
+                        await WriteFrameAsync(stream, new MessageBuilder().Build(MessageType.PairFail), handshakeCts.Token).ConfigureAwait(false);
+                        return;
+                    }
+                }
+
                 await WriteFrameAsync(stream,
                     new MessageBuilder().String(_cfg.MachineName).Bytes(salt).Bytes(nonceS).Build(MessageType.PairRequired),
                     handshakeCts.Token).ConfigureAwait(false);
@@ -250,6 +279,21 @@ public sealed class DesktopServer : IAsyncDisposable
                     case MessageType.ClipImage:
                         RaiseClipboard(ClipboardFormat.Image, payload);
                         break;
+                    case MessageType.FileBegin:
+                    {
+                        Frames.ReadFileBegin(payload.Span, out string fileName, out long size);
+                        _files.Begin(fileName, size);
+                        break;
+                    }
+                    case MessageType.FileChunk:
+                        _files.Chunk(payload.Span);
+                        break;
+                    case MessageType.FileEnd:
+                        _files.End();
+                        break;
+                    case MessageType.EdgeCross:
+                        RaiseEdge(Frames.ReadEdgeCross(payload.Span));
+                        break;
                     default:
                         break;
                 }
@@ -264,6 +308,7 @@ public sealed class DesktopServer : IAsyncDisposable
         finally
         {
             if (sessionStream != null && ReferenceEquals(_activeStream, sessionStream)) _activeStream = null;
+            try { _files.Abort(); } catch { }
             try { _sink.ReleaseAll(); } catch { }
             if (sessionStarted)
             {
@@ -299,6 +344,73 @@ public sealed class DesktopServer : IAsyncDisposable
         catch { }
     }
 
+    private void RaiseEdge(byte direction)
+    {
+        var handler = EdgeCrossed;
+        if (handler is null) return;
+        try { handler(direction); }
+        catch { }
+    }
+
+    /// <summary>边缘穿越：1 = 台式机光标碰到返回边，通知笔记本切回。</summary>
+    public async Task<bool> SendEdgeCrossAsync(byte direction)
+    {
+        var stream = _activeStream;
+        if (stream is null) return false;
+        var frame = new byte[6];
+        Frames.WriteEdgeCross(frame, direction);
+        try
+        {
+            await SendLockedAsync(stream, frame, CancellationToken.None).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>把台式机上的文件发给笔记本。按 256KB 分块发送，块间可插入心跳等帧。</summary>
+    public async Task<bool> SendFileAsync(string path)
+    {
+        var stream = _activeStream;
+        if (stream is null) return false;
+        FileInfo fi;
+        try { fi = new FileInfo(path); } catch { return false; }
+        if (!fi.Exists || fi.Length > FileReceiver.MaxFileSize) return false;
+
+        await _fileSendLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+                FileReceiver.ChunkSize, useAsync: true);
+            var head = new byte[Frames.HeaderSize + 2 + 512 + 8];
+            int n = Frames.WriteFileBegin(head, fi.Name, fs.Length);
+            await SendLockedAsync(stream, head.AsMemory(0, n), CancellationToken.None).ConfigureAwait(false);
+
+            var buf = new byte[Frames.HeaderSize + FileReceiver.ChunkSize];
+            int read;
+            while ((read = await fs.ReadAsync(buf.AsMemory(Frames.HeaderSize, FileReceiver.ChunkSize)).ConfigureAwait(false)) > 0)
+            {
+                Frames.WriteFileChunkHeader(buf, read);
+                await SendLockedAsync(stream, buf.AsMemory(0, Frames.HeaderSize + read), CancellationToken.None).ConfigureAwait(false);
+            }
+
+            var end = new byte[Frames.HeaderSize];
+            Frames.WriteFileEnd(end);
+            await SendLockedAsync(stream, end, CancellationToken.None).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            _fileSendLock.Release();
+        }
+    }
+
     /// <summary>把被控端剪贴板发给当前连接的笔记本。</summary>
     public async Task<bool> SendClipboardAsync(ClipboardContent content)
     {
@@ -328,5 +440,8 @@ public sealed class DesktopServer : IAsyncDisposable
         if (_acceptTask is not null) { try { await _acceptTask.ConfigureAwait(false); } catch { } }
         try { _sink.ReleaseAll(); } catch { }
         try { _cts.Dispose(); } catch { }
+        try { _sendLock.Dispose(); } catch { }
+        try { _fileSendLock.Dispose(); } catch { }
+        try { _files.Dispose(); } catch { }
     }
 }

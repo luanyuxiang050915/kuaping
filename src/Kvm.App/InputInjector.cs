@@ -11,12 +11,36 @@ internal sealed class InputInjector : IInputSink
     private readonly object _gate = new();
     private readonly Dictionary<ushort, (ushort Scan, bool Extended)> _keysDown = new();
     private readonly bool[] _buttonsDown = new bool[5];
+    private int _exitEdge = -1; // -1 = 不检测；否则为 (int)ScreenEdge
+    private bool _edgeFired;
+
+    /// <summary>远程控制期间光标碰到设定的「返回边」时触发（笔记本应切回本机）。</summary>
+    public event Action? EdgeExitReached;
 
     public InputInjector()
     {
         int expected = IntPtr.Size == 8 ? 40 : 28;
         if (InputSize != expected)
             Log.Warn($"INPUT 结构大小异常: {InputSize}（期望 {expected}），注入可能无效");
+    }
+
+    /// <summary>设置「光标碰到哪条边就通知笔记本切回」；null 关闭。每次调用都会重新武装。</summary>
+    public void SetEdgeExit(string? edgeName)
+    {
+        var e = ScreenEdges.ParseOrNull(edgeName);
+        _exitEdge = e is null ? -1 : (int)e.Value;
+        _edgeFired = false;
+    }
+
+    /// <summary>把台式机光标放到指定屏幕边缘中点（从笔记本穿越过来时的落点，向内缩进几像素）。</summary>
+    public void PlaceCursorAtEdge(string edgeName)
+    {
+        if (!ScreenEdges.TryParse(edgeName, out var edge)) return;
+        int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+        var (x, y) = ScreenEdges.InsetPoint(edge, w, h);
+        Native.SetCursorPos(x, y);
+        _edgeFired = false;
     }
 
     public void Key(in KeyEvent e)
@@ -32,6 +56,7 @@ internal sealed class InputInjector : IInputSink
 
     public void MouseMove(short dx, short dy)
     {
+        bool fire = false;
         lock (_gate)
         {
             var input = new Native.INPUT { type = Native.INPUT_MOUSE };
@@ -39,6 +64,19 @@ internal sealed class InputInjector : IInputSink
             input.U.mi.dy = dy;
             input.U.mi.dwFlags = Native.MOUSEEVENTF_MOVE;
             Send(input);
+
+            if (_exitEdge >= 0 && !_edgeFired &&
+                Native.GetCursorPos(out var p) &&
+                ScreenEdges.IsAtEdge((ScreenEdge)_exitEdge, p.X, p.Y,
+                    Native.GetSystemMetrics(Native.SM_CXSCREEN), Native.GetSystemMetrics(Native.SM_CYSCREEN)))
+            {
+                _edgeFired = true;
+                fire = true;
+            }
+        }
+        if (fire)
+        {
+            try { EdgeExitReached?.Invoke(); } catch { }
         }
     }
 

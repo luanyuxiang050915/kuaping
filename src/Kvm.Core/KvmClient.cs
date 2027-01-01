@@ -22,6 +22,8 @@ public sealed class KvmClient : IAsyncDisposable
     private readonly NetworkStream _stream;
     private readonly FrameReader _reader;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly SemaphoreSlim _fileSendLock = new(1, 1);
+    private readonly FileReceiver _files;
     private readonly CancellationTokenSource _cts = new();
     private readonly byte[] _hbBuf = new byte[16];
     private Task? _recvTask;
@@ -36,17 +38,25 @@ public sealed class KvmClient : IAsyncDisposable
     public string PeerName { get; }
     public event Action? Disconnected;
     public event Action<ClipboardFormat, byte[]>? ClipboardReceived;
+    public event Action<string>? FileReceived;
+    public event Action<byte>? EdgeCrossed;
 
-    private KvmClient(TcpClient tcp, NetworkStream stream, FrameReader reader, string peerName)
+    private KvmClient(TcpClient tcp, NetworkStream stream, FrameReader reader, string peerName, string? receiveDirectory)
     {
         _tcp = tcp;
         _stream = stream;
         _reader = reader;
         PeerName = peerName;
+        _files = new FileReceiver(receiveDirectory);
+        _files.FileCompleted += path =>
+        {
+            try { FileReceived?.Invoke(path); } catch { }
+        };
     }
 
     public static async Task<ConnectResult> ConnectAsync(
-        string host, int port, string clientName, byte[]? storedKey, string? pin, CancellationToken ct)
+        string host, int port, string clientName, byte[]? storedKey, string? pin, CancellationToken ct,
+        string? receiveDirectory = null)
     {
         var tcp = new TcpClient { NoDelay = true };
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -84,6 +94,11 @@ public sealed class KvmClient : IAsyncDisposable
             {
                 (peerName, salt, nonceS) = MessageParser.ParsePairRequired(payload);
             }
+            else if (type == MessageType.PairFail)
+            {
+                // 台式机端在配对确认框里点了「拒绝」
+                throw new PairingRejectedException();
+            }
             else
             {
                 throw new KvmProtocolException($"握手阶段收到意外消息 {type}");
@@ -97,6 +112,8 @@ public sealed class KvmClient : IAsyncDisposable
                 if (string.IsNullOrWhiteSpace(pin))
                     throw new PairingRequiredException();
 
+                // 台式机端可能弹出确认框等用户点「允许」，这里给配对阶段留足时间
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(75));
                 key = Handshake.DeriveKeyFromPin(pin.Trim(), salt!);
                 var proof = Handshake.ComputeProof(key, Handshake.LabelPair, nonceC, nonceS);
                 await WriteFrameAsync(stream, new MessageBuilder().Bytes(proof).Build(MessageType.PairProof),
@@ -126,7 +143,7 @@ public sealed class KvmClient : IAsyncDisposable
                     throw new KvmProtocolException("对端身份校验失败");
             }
 
-            var client = new KvmClient(tcp, stream, reader, peerName);
+            var client = new KvmClient(tcp, stream, reader, peerName, receiveDirectory);
             client.Start();
             return new ConnectResult { Client = client, Key = key, NewlyPaired = newlyPaired, PeerName = peerName };
         }
@@ -176,6 +193,21 @@ public sealed class KvmClient : IAsyncDisposable
                     case MessageType.ClipImage:
                         RaiseClipboard(ClipboardFormat.Image, payload);
                         break;
+                    case MessageType.FileBegin:
+                    {
+                        Frames.ReadFileBegin(payload.Span, out string fileName, out long size);
+                        _files.Begin(fileName, size);
+                        break;
+                    }
+                    case MessageType.FileChunk:
+                        _files.Chunk(payload.Span);
+                        break;
+                    case MessageType.FileEnd:
+                        _files.End();
+                        break;
+                    case MessageType.EdgeCross:
+                        RaiseEdge(Frames.ReadEdgeCross(payload.Span));
+                        break;
                     default:
                         break; // 其他消息忽略，保持向前兼容
                 }
@@ -185,6 +217,7 @@ public sealed class KvmClient : IAsyncDisposable
         catch (Exception) { }
         finally
         {
+            _files.Abort();
             MarkDisconnected();
         }
     }
@@ -256,6 +289,62 @@ public sealed class KvmClient : IAsyncDisposable
         catch { }
     }
 
+    private void RaiseEdge(byte direction)
+    {
+        var handler = EdgeCrossed;
+        if (handler is null) return;
+        try { handler(direction); }
+        catch { }
+    }
+
+    /// <summary>把本机文件发给台式机。大文件按 256KB 分块发送，块间可插入输入帧，不会卡住键鼠。</summary>
+    public async Task<bool> SendFileAsync(string path)
+    {
+        if (!_connected) return false;
+        FileInfo fi;
+        try { fi = new FileInfo(path); } catch { return false; }
+        if (!fi.Exists || fi.Length > FileReceiver.MaxFileSize) return false;
+
+        try
+        {
+            await _fileSendLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+
+        try
+        {
+            await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+                FileReceiver.ChunkSize, useAsync: true);
+            var head = new byte[Frames.HeaderSize + 2 + 512 + 8];
+            int n = Frames.WriteFileBegin(head, fi.Name, fs.Length);
+            await SendAsync(head.AsMemory(0, n), _cts.Token).ConfigureAwait(false);
+
+            var buf = new byte[Frames.HeaderSize + FileReceiver.ChunkSize];
+            int read;
+            while ((read = await fs.ReadAsync(buf.AsMemory(Frames.HeaderSize, FileReceiver.ChunkSize), _cts.Token).ConfigureAwait(false)) > 0)
+            {
+                Frames.WriteFileChunkHeader(buf, read);
+                await SendAsync(buf.AsMemory(0, Frames.HeaderSize + read), _cts.Token).ConfigureAwait(false);
+            }
+
+            var end = new byte[Frames.HeaderSize];
+            Frames.WriteFileEnd(end);
+            await SendAsync(end, _cts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            _fileSendLock.Release();
+        }
+    }
+
     /// <summary>把剪贴板内容发给被控端。大块数据走异步锁，不占用输入发送线程。</summary>
     public async Task<bool> SendClipboardAsync(ClipboardContent content)
     {
@@ -302,5 +391,7 @@ public sealed class KvmClient : IAsyncDisposable
         if (_hbTask is not null) { try { await _hbTask.ConfigureAwait(false); } catch { } }
         try { _cts.Dispose(); } catch { }
         try { _sendLock.Dispose(); } catch { }
+        try { _fileSendLock.Dispose(); } catch { }
+        try { _files.Dispose(); } catch { }
     }
 }

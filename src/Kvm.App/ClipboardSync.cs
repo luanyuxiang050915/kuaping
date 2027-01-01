@@ -19,6 +19,9 @@ internal sealed class ClipboardSync : NativeWindow, IDisposable
     /// <summary>本机剪贴板发生变化（且不是由对端写入引起的）。</summary>
     public event Action<ClipboardContent>? LocalChanged;
 
+    /// <summary>本机复制了文件（资源管理器里 Ctrl+C 等），参数是文件完整路径列表。</summary>
+    public event Action<string[]>? FilesCopied;
+
     public ClipboardSync(Func<bool> enabled)
     {
         _enabled = enabled;
@@ -50,6 +53,14 @@ internal sealed class ClipboardSync : NativeWindow, IDisposable
             if (seq == 0 || seq == _ignoreSequence) return; // 自己刚写入的，不回发
             if (!_enabled()) return;
 
+            // 复制的文件优先：资源管理器复制文件时剪贴板里是 CF_HDROP，交给文件传输通道
+            var files = TryClipboard(ReadFileList);
+            if (files is { Length: > 0 })
+            {
+                FilesCopied?.Invoke(files);
+                return;
+            }
+
             var content = ReadLocal();
             if (content is null) return; // 文件列表等不支持的格式直接忽略
             LocalChanged?.Invoke(content);
@@ -57,6 +68,47 @@ internal sealed class ClipboardSync : NativeWindow, IDisposable
         catch (Exception ex)
         {
             Log.Warn("读取本机剪贴板失败: " + ex.Message);
+        }
+    }
+
+    private static string[]? ReadFileList()
+    {
+        if (!Clipboard.ContainsFileDropList()) return null;
+        var list = Clipboard.GetFileDropList();
+        if (list is null || list.Count == 0) return null;
+        var arr = new string[list.Count];
+        list.CopyTo(arr, 0);
+        return arr;
+    }
+
+    /// <summary>把收到的文件写回本机剪贴板（文件列表），这样在本机 Ctrl+V 就能直接粘贴这些文件。</summary>
+    public void ApplyReceivedFiles(IReadOnlyList<string> paths)
+    {
+        if (_disposed || paths.Count == 0) return;
+        try
+        {
+            var list = new System.Collections.Specialized.StringCollection();
+            foreach (var p in paths)
+                if (!string.IsNullOrEmpty(p) && File.Exists(p)) list.Add(p);
+            if (list.Count == 0) return;
+
+            for (int i = 0; i < 10; i++)
+            {
+                try
+                {
+                    Clipboard.SetFileDropList(list);
+                    break;
+                }
+                catch (ExternalException) when (i < 9)
+                {
+                    Thread.Sleep(30);
+                }
+            }
+            _ignoreSequence = Native.GetClipboardSequenceNumber();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("写入文件剪贴板失败: " + ex.Message);
         }
     }
 

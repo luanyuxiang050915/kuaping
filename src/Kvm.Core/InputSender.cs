@@ -8,7 +8,7 @@ namespace Kvm.Core;
 /// </summary>
 public sealed class InputSender : IDisposable
 {
-    private enum Kind : byte { Move, Key, Button, Wheel, ReleaseAll, ControlState }
+    private enum Kind : byte { Move, Key, Button, Wheel, ReleaseAll, ControlState, EdgeCross }
 
     private readonly struct Item
     {
@@ -19,6 +19,7 @@ public sealed class InputSender : IDisposable
         public readonly MouseButtonEvent Button;
         public readonly MouseWheelEvent Wheel;
         public readonly bool State;
+        public readonly byte Edge;
 
         public Item(Kind kind)
         {
@@ -28,6 +29,7 @@ public sealed class InputSender : IDisposable
             Button = default;
             Wheel = default;
             State = false;
+            Edge = 0;
         }
 
         public Item(short dx, short dy) : this(Kind.Move) { Dx = dx; Dy = dy; }
@@ -35,6 +37,7 @@ public sealed class InputSender : IDisposable
         public Item(MouseButtonEvent b) : this(Kind.Button) { Button = b; }
         public Item(MouseWheelEvent w) : this(Kind.Wheel) { Wheel = w; }
         public Item(bool state) : this(Kind.ControlState) { State = state; }
+        public Item(byte edge) : this(Kind.EdgeCross) { Edge = edge; }
     }
 
     private readonly KvmClient _client;
@@ -64,6 +67,7 @@ public sealed class InputSender : IDisposable
     public void EnqueueWheel(in MouseWheelEvent e) => Add(new Item(e));
     public void EnqueueReleaseAll() => Add(new Item(Kind.ReleaseAll));
     public void EnqueueControlState(bool remote) => Add(new Item(remote));
+    public void EnqueueEdgeCross(byte direction) => Add(new Item(direction));
 
     private void Add(in Item item)
     {
@@ -147,6 +151,7 @@ public sealed class InputSender : IDisposable
             case Kind.Wheel: return len + Frames.WriteMouseWheel(_buf.AsSpan(len), item.Wheel);
             case Kind.ReleaseAll: return len + Frames.WriteReleaseAll(_buf.AsSpan(len));
             case Kind.ControlState: return len + Frames.WriteControlState(_buf.AsSpan(len), item.State);
+            case Kind.EdgeCross: return len + Frames.WriteEdgeCross(_buf.AsSpan(len), item.Edge);
             default: return len;
         }
     }

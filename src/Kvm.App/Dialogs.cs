@@ -149,25 +149,34 @@ internal sealed class PairDialog : Form
             DialogResult = DialogResult.Cancel,
         };
 
-        btnOk.Click += (_, _) =>
-        {
-            if (_pin.Text.Trim().Length != 6)
-            {
-                MessageBox.Show(this, "请输入台式机上显示的 6 位配对码。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            if (!TryParseAddress(_address.Text, _defaultTcpPort, out var host, out var port))
-            {
-                MessageBox.Show(this, "地址无法识别。请输入台式机的纯数字 IP，例如 192.168.1.74（不要带中文标点或多余文字）。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            _address.Text = $"{host}:{port}"; // 回填清洗后的地址，用户能看到实际使用的值
-            DialogResult = DialogResult.OK;
-        };
+        btnOk.Click += (_, _) => TryAccept();
 
         Controls.AddRange(new Control[] { lblList, _list, _refresh, lblAddr, _address, lblPin, _pin, lblHint, btnOk, btnCancel });
         AcceptButton = btnOk;
         CancelButton = btnCancel;
+        _list.DoubleClick += (_, _) =>
+        {
+            if (_list.SelectedItem is DiscoveredItem) TryAccept();
+        };
+    }
+
+    /// <summary>校验配对码和地址；通过则回填清洗后的地址并关闭对话框。</summary>
+    private void TryAccept()
+    {
+        if (_pin.Text.Trim().Length != 6)
+        {
+            MessageBox.Show(this, "请输入台式机上显示的 6 位配对码。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _pin.Focus();
+            return;
+        }
+        if (!TryParseAddress(_address.Text, _defaultTcpPort, out var host, out var port))
+        {
+            MessageBox.Show(this, "地址无法识别。请输入台式机的纯数字 IP，例如 192.168.1.74（不要带中文标点或多余文字）。", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _address.Focus();
+            return;
+        }
+        _address.Text = $"{host}:{port}"; // 回填清洗后的地址，用户能看到实际使用的值
+        DialogResult = DialogResult.OK;
     }
 
     public static bool TryParseAddress(string? text, int defaultPort, out string host, out int port) =>
@@ -206,6 +215,7 @@ internal sealed class PairDialog : Form
                 return;
             }
             foreach (var d in list) _list.Items.Add(new DiscoveredItem(d));
+            if (list.Count == 1) _list.SelectedIndex = 0; // 只发现一台时直接选中并填入地址
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -220,6 +230,91 @@ internal sealed class PairDialog : Form
         {
             if (!IsDisposed) _refresh.Enabled = true;
         }
+    }
+}
+
+/// <summary>被控端：有新的笔记本请求配对时弹窗确认（设备名、IP、配对码），45 秒不操作自动拒绝。</summary>
+internal sealed class PairConfirmDialog : Form
+{
+    private readonly Label _countdown = new();
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 500 };
+    private readonly DateTime _deadline;
+
+    public PairConfirmDialog(string clientName, string ip, string pin)
+    {
+        _deadline = DateTime.UtcNow.AddSeconds(45);
+
+        Text = "配对请求";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(420, 300);
+        Font = new Font("Microsoft YaHei UI", 9F);
+        TopMost = true;
+
+        var title = new Label
+        {
+            Text = "有一台新的笔记本请求配对",
+            AutoSize = true,
+            Location = new Point(24, 20),
+            Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold),
+        };
+
+        var info = new Label
+        {
+            Text = $"设备：{clientName}\nIP：{ip}\n\n请核对笔记本上输入的配对码是否与下面一致，确认是本人的设备再允许：",
+            Location = new Point(24, 54),
+            Size = new Size(372, 70),
+        };
+
+        var lblPin = new Label
+        {
+            Text = pin,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Location = new Point(24, 128),
+            Size = new Size(372, 60),
+            Font = new Font("Consolas", 30F, FontStyle.Bold),
+            BackColor = Color.FromArgb(245, 246, 248),
+        };
+
+        _countdown.Location = new Point(24, 196);
+        _countdown.Size = new Size(372, 20);
+        _countdown.TextAlign = ContentAlignment.MiddleCenter;
+        _countdown.ForeColor = SystemColors.GrayText;
+
+        var btnAllow = new Button
+        {
+            Text = "允许配对",
+            Location = new Point(210, 240),
+            Size = new Size(94, 34),
+            DialogResult = DialogResult.OK,
+        };
+        var btnDeny = new Button
+        {
+            Text = "拒绝",
+            Location = new Point(310, 240),
+            Size = new Size(86, 34),
+            DialogResult = DialogResult.Cancel,
+        };
+
+        Controls.AddRange(new Control[] { title, info, lblPin, _countdown, btnAllow, btnDeny });
+        AcceptButton = btnAllow;
+        CancelButton = btnDeny;
+
+        _timer.Tick += (_, _) =>
+        {
+            var left = _deadline - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return;
+            }
+            _countdown.Text = $"{(int)left.TotalSeconds} 秒内未确认将自动拒绝";
+        };
+        _timer.Start();
+        FormClosed += (_, _) => _timer.Dispose();
     }
 }
 

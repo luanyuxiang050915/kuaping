@@ -25,10 +25,20 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ToolStripMenuItem _miUnpair = new();
     private readonly ToolStripMenuItem _miHotkey = new();
     private readonly ToolStripMenuItem _miClipboard = new();
+    private readonly ToolStripMenuItem _miFileAutoSync = new();
+    private readonly ToolStripMenuItem _miEdgeSwitch = new();
+    private readonly ToolStripMenuItem _miNaturalScroll = new();
+    private readonly ToolStripMenuItem _miSendFile = new();
     private readonly ToolStripMenuItem _miAutoStart = new();
 
     // 剪贴板同步
     private ClipboardSync? _clipboard;
+
+    // 触控板手势窗口（远程模式下显示）
+    private TouchpadOverlay? _touchpad;
+    private TouchpadGestureEngine? _touchpadEngine;
+    private long _edgeBlockedUntil;
+    private volatile bool _desktopRemote;
 
     // 被控端
     private DesktopServer? _server;
@@ -75,6 +85,12 @@ internal sealed class TrayApp : ApplicationContext
         // 剪贴板监听必须在 UI（STA）线程创建，先于网络会话建立，避免漏掉最早的变化
         _clipboard = new ClipboardSync(() => _cfg.ClipboardSync);
         _clipboard.LocalChanged += OnLocalClipboardChanged;
+        _clipboard.FilesCopied += OnLocalFilesCopied;
+
+        // 触控板手势窗口也必须在 UI 线程创建；平时隐藏，进入远程控制时显示并注册
+        _touchpadEngine = new TouchpadGestureEngine(_cfg.TouchpadScrollGain, 1.0, _cfg.TouchpadNaturalScroll);
+        _touchpad = new TouchpadOverlay(_touchpadEngine);
+        _touchpad.Gesture += OnTouchpadGesture;
 
         if (_isDesktop) StartDesktop();
         else StartLaptop();
@@ -140,6 +156,21 @@ internal sealed class TrayApp : ApplicationContext
         _miClipboard.Text = "剪贴板同步";
         _miClipboard.Click += (_, _) => ToggleClipboardSync();
         _menu.Items.Add(_miClipboard);
+        _miFileAutoSync.Text = "复制文件自动同步";
+        _miFileAutoSync.Click += (_, _) => ToggleFileAutoSync();
+        _menu.Items.Add(_miFileAutoSync);
+        _miSendFile.Text = "发送文件到对端...";
+        _miSendFile.Click += (_, _) => ShowSendFileDialog();
+        _menu.Items.Add(_miSendFile);
+        _miEdgeSwitch.Text = "屏幕边缘穿越";
+        _miEdgeSwitch.Click += (_, _) => ToggleEdgeSwitch();
+        _menu.Items.Add(_miEdgeSwitch);
+        if (!_isDesktop)
+        {
+            _miNaturalScroll.Text = "触控板自然滚动";
+            _miNaturalScroll.Click += (_, _) => ToggleNaturalScroll();
+            _menu.Items.Add(_miNaturalScroll);
+        }
         _miAutoStart.Text = "开机自启";
         _miAutoStart.Click += (_, _) => ToggleAutoStart();
         _menu.Items.Add(_miAutoStart);
@@ -151,6 +182,10 @@ internal sealed class TrayApp : ApplicationContext
         {
             _miAutoStart.Checked = AutoStart.IsEnabled();
             _miClipboard.Checked = _cfg.ClipboardSync;
+            _miFileAutoSync.Checked = _cfg.FileAutoSync;
+            _miEdgeSwitch.Checked = _cfg.EdgeSwitch;
+            _miNaturalScroll.Checked = _cfg.TouchpadNaturalScroll;
+            _miSendFile.Enabled = _isDesktop ? (_server?.HasClient ?? false) : (_client is { IsConnected: true });
         };
     }
 
@@ -162,7 +197,8 @@ internal sealed class TrayApp : ApplicationContext
         Firewall.EnsureDesktopRules();
         try
         {
-            _server = new DesktopServer(_cfg, _injector, SaveConfig);
+            _server = new DesktopServer(_cfg, _injector, SaveConfig, FileReceiver.DefaultDirectory);
+            _server.ConfirmPairing = ConfirmPairingOnUi;
             _server.ClientConnected += name =>
             {
                 Log.Info($"笔记本已连接: {name}");
@@ -172,10 +208,14 @@ internal sealed class TrayApp : ApplicationContext
             _server.ClientDisconnected += name =>
             {
                 Log.Info($"笔记本已断开: {name}");
+                _desktopRemote = false;
+                _injector?.SetEdgeExit(null);
                 UpdateStatus();
             };
             _server.ControlStateChanged += remote =>
             {
+                _desktopRemote = remote;
+                _injector?.SetEdgeExit(remote && _cfg.EdgeSwitch ? _cfg.DesktopEdge : null);
                 UpdateStatus();
                 if (remote) Notify("笔记本正在控制本机", "在笔记本上按热键即可切回");
             };
@@ -185,6 +225,9 @@ internal sealed class TrayApp : ApplicationContext
                 Notify($"新的配对码：{pin}", "在笔记本上点「配对台式机」输入");
             };
             _server.ClipboardReceived += OnRemoteClipboard;
+            _server.FileReceived += OnFileReceived;
+            _server.EdgeCrossed += OnDesktopEdgeCrossed;
+            _injector.EdgeExitReached += OnDesktopEdgeExitReached;
             _server.Start();
 
             _discovery = new DiscoveryResponder(_cfg.UdpPort, _cfg.MachineName, _cfg.TcpPort, () => _server?.IsPaired ?? false);
@@ -251,11 +294,13 @@ internal sealed class TrayApp : ApplicationContext
 
         _capture = new InputCapture(new HotkeyStateMachine(def));
         _capture.ToggleRequested += ToggleRemote;
+        _capture.EdgeEnterRequested += OnEdgeEnterRequested;
         _capture.KeyCaptured += e => _sender?.EnqueueKey(e);
         _capture.MoveCaptured += (dx, dy) => _sender?.EnqueueMove(dx, dy);
         _capture.ButtonCaptured += (b, down) => _sender?.EnqueueButton(new MouseButtonEvent(b, down));
         _capture.WheelCaptured += (d, h) => _sender?.EnqueueWheel(new MouseWheelEvent(d, h));
         _capture.Failed += msg => Notify("输入钩子异常", msg);
+        _capture.SetEdgeEnter(_cfg.EdgeSwitch ? _cfg.LaptopEdge : null);
         _capture.Start();
 
         UpdateStatus();
@@ -290,6 +335,8 @@ internal sealed class TrayApp : ApplicationContext
 
         _remote = true;
         _capture?.SetRemoteMode(true);
+        TouchpadActivity.Clear();
+        Ui(() => _touchpad?.SetActive(true));
         sender.EnqueueReleaseAll();
         sender.EnqueueControlState(true);
         Log.Info("进入远程控制");
@@ -300,7 +347,12 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (!_remote) return;
         _remote = false;
+        Ui(() => _touchpad?.SetActive(false));
+        TouchpadActivity.Clear();
         _capture?.SetRemoteMode(false);
+        // 退出后光标若落在触发边上（例如从顶边进入时保存的位置就是 y=0），往里挪一点，避免下一次鼠标移动立刻又穿越
+        if (_cfg.EdgeSwitch && !_isDesktop) _capture?.PlaceCursorAtEdge(_cfg.LaptopEdge);
+        _edgeBlockedUntil = Environment.TickCount64 + 800;
         var sender = _sender;
         if (sender != null)
         {
@@ -311,6 +363,22 @@ internal sealed class TrayApp : ApplicationContext
         UpdateStatus();
     }
 
+    /// <summary>光标碰到笔记本设定的边缘（默认屏幕顶部）：进入远程控制接管台式机。</summary>
+    private void OnEdgeEnterRequested()
+    {
+        if (!_cfg.EdgeSwitch || _remote) return;
+        if (Environment.TickCount64 < _edgeBlockedUntil) return;
+        if (_client is not { IsConnected: true } || _sender is null) return;
+        Ui(EnterRemote);
+    }
+
+    /// <summary>台式机反馈：光标在台式机屏幕上碰到了返回边（direction==1），笔记本切回本机。</summary>
+    private void OnClientEdgeCrossed(byte direction)
+    {
+        if (direction != 1) return;
+        Ui(() => ExitRemote("边缘穿越"));
+    }
+
     private async Task ConnectAsync(string host, int port, string? pin, bool interactive)
     {
         if (_connecting) return;
@@ -318,7 +386,8 @@ internal sealed class TrayApp : ApplicationContext
         try
         {
             UpdateStatus("正在连接 " + host + "...");
-            var result = await KvmClient.ConnectAsync(host, port, _cfg.MachineName, _cfg.PairKey, pin, CancellationToken.None);
+            var result = await KvmClient.ConnectAsync(host, port, _cfg.MachineName, _cfg.PairKey, pin, CancellationToken.None,
+                FileReceiver.DefaultDirectory);
 
             _cfg.PairKey = result.Key;
             _cfg.PeerAddress = host;
@@ -329,6 +398,8 @@ internal sealed class TrayApp : ApplicationContext
             var sender = new InputSender(result.Client);
             result.Client.Disconnected += OnClientDisconnected;
             result.Client.ClipboardReceived += OnRemoteClipboard;
+            result.Client.FileReceived += OnFileReceived;
+            result.Client.EdgeCrossed += OnClientEdgeCrossed;
             _sender = sender;
             _client = result.Client;
 
@@ -343,7 +414,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            bool fatal = ex is PairingFailedException or AuthenticationFailedException or PairingRequiredException;
+            bool fatal = ex is PairingFailedException or PairingRejectedException or AuthenticationFailedException or PairingRequiredException;
             bool invalidAddress = ex is SocketException { SocketErrorCode: SocketError.HostNotFound };
             Log.Warn($"连接失败 {host}:{port}: {ex.GetType().Name} {ex.Message}");
             UpdateStatus(fatal ? "配对失效，请重新配对" : invalidAddress ? "地址无效，请重新配对" : "未连接台式机，重连中...");
@@ -366,6 +437,8 @@ internal sealed class TrayApp : ApplicationContext
         {
             case PairingFailedException:
                 return "配对码错误或已过期，请在台式机上重新查看配对码。";
+            case PairingRejectedException:
+                return "台式机拒绝了这次配对请求。\n请确认台式机上弹出的「配对请求」确认框里点了「允许配对」（核对设备名和配对码一致）。";
             case AuthenticationFailedException:
                 return "认证失败：台式机可能重置过配对，请重新配对。";
             case PairingRequiredException:
@@ -400,6 +473,8 @@ internal sealed class TrayApp : ApplicationContext
         {
             client.Disconnected -= OnClientDisconnected;
             client.ClipboardReceived -= OnRemoteClipboard;
+            client.FileReceived -= OnFileReceived;
+            client.EdgeCrossed -= OnClientEdgeCrossed;
         }
         Log.Info("与台式机的连接已断开");
 
@@ -433,6 +508,8 @@ internal sealed class TrayApp : ApplicationContext
         {
             client.Disconnected -= OnClientDisconnected;
             client.ClipboardReceived -= OnRemoteClipboard;
+            client.FileReceived -= OnFileReceived;
+            client.EdgeCrossed -= OnClientEdgeCrossed;
         }
         Task.Run(() =>
         {
@@ -513,6 +590,260 @@ internal sealed class TrayApp : ApplicationContext
             Notify("已开启剪贴板同步", "任一端复制的文本和图片都会同步到另一端");
         else
             Notify("已关闭剪贴板同步", "两端剪贴板不再互通");
+    }
+
+    // ---------------- 触控板手势 ----------------
+
+    /// <summary>触控板手势窗口回调（UI 线程）：把滚动 / 缩放 / 多指轻触 / 三指滑动转发给台式机。</summary>
+    private void OnTouchpadGesture(TouchpadGesture g)
+    {
+        if (!_remote) return;
+        var sender = _sender;
+        if (sender is null) return;
+
+        switch (g)
+        {
+            case ScrollGesture s:
+                if (s.WheelY != 0)
+                    sender.EnqueueWheel(new MouseWheelEvent((short)Math.Clamp(s.WheelY, short.MinValue, short.MaxValue), false));
+                if (s.WheelX != 0)
+                    sender.EnqueueWheel(new MouseWheelEvent((short)Math.Clamp(s.WheelX, short.MinValue, short.MaxValue), true));
+                break;
+
+            case ZoomGesture z:
+                if (z.WheelDelta != 0)
+                {
+                    // 缩放 = Ctrl + 滚轮
+                    sender.EnqueueKey(new KeyEvent(true, false, 0xA2, 0x1D));
+                    sender.EnqueueWheel(new MouseWheelEvent((short)Math.Clamp(z.WheelDelta, short.MinValue, short.MaxValue), false));
+                    sender.EnqueueKey(new KeyEvent(false, false, 0xA2, 0x1D));
+                }
+                break;
+
+            case TapGesture t:
+                // 单指轻触/左键仍由系统正常合成并转发，这里只处理系统不会合成的双指右键、三指中键
+                if (t.Fingers == 2)
+                {
+                    sender.EnqueueButton(new MouseButtonEvent(MouseButtonId.Right, true));
+                    sender.EnqueueButton(new MouseButtonEvent(MouseButtonId.Right, false));
+                }
+                else if (t.Fingers >= 3)
+                {
+                    sender.EnqueueButton(new MouseButtonEvent(MouseButtonId.Middle, true));
+                    sender.EnqueueButton(new MouseButtonEvent(MouseButtonId.Middle, false));
+                }
+                break;
+
+            case SwipeGesture sw:
+                // 三指滑动：上=任务视图(Win+Tab) 下=显示桌面(Win+D) 左=上一个窗口(Alt+Shift+Tab) 右=下一个窗口(Alt+Tab)
+                switch (sw.Direction)
+                {
+                    case SwipeDirection.Up:
+                        SendCombo((0x5B, true), (0x09, false));
+                        break;
+                    case SwipeDirection.Down:
+                        SendCombo((0x5B, true), (0x44, false));
+                        break;
+                    case SwipeDirection.Left:
+                        SendCombo((0x12, false), (0x10, false), (0x09, false));
+                        break;
+                    case SwipeDirection.Right:
+                        SendCombo((0x12, false), (0x09, false));
+                        break;
+                }
+                break;
+        }
+    }
+
+    private void SendCombo(params (ushort Vk, bool Extended)[] keys)
+    {
+        var sender = _sender;
+        if (sender is null || keys.Length == 0) return;
+        for (int i = 0; i < keys.Length; i++)
+            sender.EnqueueKey(new KeyEvent(true, keys[i].Extended, keys[i].Vk, 0));
+        for (int i = keys.Length - 1; i >= 0; i--)
+            sender.EnqueueKey(new KeyEvent(false, keys[i].Extended, keys[i].Vk, 0));
+    }
+
+    private void ToggleNaturalScroll()
+    {
+        _cfg.TouchpadNaturalScroll = !_cfg.TouchpadNaturalScroll;
+        SaveConfig();
+        _touchpadEngine?.Configure(_cfg.TouchpadScrollGain, 1.0, _cfg.TouchpadNaturalScroll);
+        Notify(_cfg.TouchpadNaturalScroll ? "已开启触控板自然滚动" : "已关闭触控板自然滚动（传统方向）",
+            _cfg.TouchpadNaturalScroll ? "双指上下滑动时内容跟手移动" : "双指上滑 = 页面向下滚动");
+    }
+
+    // ---------------- 文件传输 ----------------
+
+    /// <summary>本机剪贴板里复制了文件（UI 线程）：开启自动同步且已连接时发给对端。</summary>
+    private void OnLocalFilesCopied(string[] paths)
+    {
+        if (!_cfg.FileAutoSync) return;
+        bool connected = _isDesktop ? (_server?.HasClient ?? false) : (_client is { IsConnected: true });
+        if (!connected) return;
+
+        var files = paths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToArray();
+        if (files.Length == 0) return;
+
+        var peer = _isDesktop ? "笔记本" : (_cfg.PeerName ?? "台式机");
+        Notify($"正在发送 {files.Length} 个文件到{peer}", string.Join("、", files.Take(3).Select(Path.GetFileName)) +
+            (files.Length > 3 ? " 等" : ""));
+        _ = SendFilesAsync(files, peer);
+    }
+
+    private async Task SendFilesAsync(string[] files, string peer)
+    {
+        int ok = 0, fail = 0;
+        foreach (var file in files)
+        {
+            try
+            {
+                bool sent = _isDesktop
+                    ? await (_server?.SendFileAsync(file) ?? Task.FromResult(false))
+                    : await (_client?.SendFileAsync(file) ?? Task.FromResult(false));
+                if (sent) ok++; else fail++;
+            }
+            catch (Exception ex)
+            {
+                fail++;
+                Log.Warn($"发送文件失败 {Path.GetFileName(file)}: {ex.Message}");
+            }
+        }
+        if (ok > 0 && fail == 0) Notify($"已发送 {ok} 个文件到{peer}", "文件保存在对端的「下载\\LaptopKvm」目录");
+        else if (ok > 0) Notify($"已发送 {ok} 个文件，{fail} 个失败", "请检查对端是否仍然连接");
+        else if (fail > 0) Notify("文件发送失败", "连接可能已断开，请稍后重试");
+    }
+
+    /// <summary>对端发来的文件已保存到本机（网络线程回调）。</summary>
+    private void OnFileReceived(string path)
+    {
+        var name = Path.GetFileName(path);
+        Log.Info($"收到文件: {path}");
+        Notify($"收到文件：{name}", "已保存到「下载\\LaptopKvm」，可直接在资源管理器里 Ctrl+V 粘贴");
+        Ui(() =>
+        {
+            if (_cfg.ClipboardSync) _clipboard?.ApplyReceivedFiles(new[] { path });
+        });
+    }
+
+    private void ShowSendFileDialog()
+    {
+        bool connected = _isDesktop ? (_server?.HasClient ?? false) : (_client is { IsConnected: true });
+        if (!connected)
+        {
+            Notify("未连接对端", "先连接/配对方能发送文件");
+            return;
+        }
+        if (_dialogOpen) return;
+        _dialogOpen = true;
+        try
+        {
+            using var dlg = new OpenFileDialog
+            {
+                Title = "选择要发送到对端的文件",
+                Multiselect = true,
+                CheckFileExists = true,
+            };
+            if (dlg.ShowDialog() != DialogResult.OK) return;
+            var files = dlg.FileNames;
+            if (files.Length == 0) return;
+            var peer = _isDesktop ? "笔记本" : (_cfg.PeerName ?? "台式机");
+            Notify($"正在发送 {files.Length} 个文件到{peer}", "文件较大时请保持连接");
+            _ = SendFilesAsync(files, peer);
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+    }
+
+    private void ToggleFileAutoSync()
+    {
+        _cfg.FileAutoSync = !_cfg.FileAutoSync;
+        SaveConfig();
+        Notify(_cfg.FileAutoSync ? "已开启文件自动同步" : "已关闭文件自动同步",
+            _cfg.FileAutoSync ? "复制文件后自动发送到对端（仍可用菜单手动发送）" : "复制文件不再自动发送");
+    }
+
+    // ---------------- 屏幕边缘穿越 ----------------
+
+    private void ToggleEdgeSwitch()
+    {
+        _cfg.EdgeSwitch = !_cfg.EdgeSwitch;
+        SaveConfig();
+        if (_isDesktop)
+        {
+            _injector?.SetEdgeExit(_cfg.EdgeSwitch && _desktopRemote ? _cfg.DesktopEdge : null);
+        }
+        else
+        {
+            _capture?.SetEdgeEnter(_cfg.EdgeSwitch ? _cfg.LaptopEdge : null);
+        }
+        var (edgeName, action) = _isDesktop
+            ? (_cfg.DesktopEdge, "控制时把光标移到该边会切回笔记本")
+            : (_cfg.LaptopEdge, "光标滑到该边会自动进入远程控制");
+        Notify(_cfg.EdgeSwitch ? "已开启屏幕边缘穿越" : "已关闭屏幕边缘穿越",
+            _cfg.EdgeSwitch ? $"{EdgeText(edgeName)}：{action}" : "只能用热键切换");
+    }
+
+    private static string EdgeText(string edge) => edge switch
+    {
+        "top" => "屏幕顶部",
+        "bottom" => "屏幕底部",
+        "left" => "屏幕左边缘",
+        "right" => "屏幕右边缘",
+        _ => edge,
+    };
+
+    /// <summary>笔记本发来的 EdgeCross(0)：把台式机光标放到返回边（默认屏幕底部）内侧。</summary>
+    private void OnDesktopEdgeCrossed(byte direction)
+    {
+        if (direction != 0) return;
+        _injector?.PlaceCursorAtEdge(_cfg.DesktopEdge);
+    }
+
+    /// <summary>远程控制时台式机光标碰到了返回边：通知笔记本切回本机。</summary>
+    private void OnDesktopEdgeExitReached()
+    {
+        if (!_cfg.EdgeSwitch || !_desktopRemote) return;
+        var server = _server;
+        if (server is not { HasClient: true }) return;
+        Log.Info("台式机光标到达返回边，通知笔记本切回");
+        _ = server.SendEdgeCrossAsync(1);
+    }
+
+    // ---------------- 配对确认 ----------------
+
+    /// <summary>台式机端：新的笔记本请求配对时在 UI 线程弹确认框（阻塞网络线程等待结果，最多 45 秒）。</summary>
+    private bool ConfirmPairingOnUi(string clientName, string ip, string pin)
+    {
+        if (_cleanedUp) return false;
+        bool result = false;
+        try
+        {
+            if (_marshal.IsHandleCreated && _marshal.InvokeRequired)
+            {
+                _marshal.Invoke(new Action(() => result = ShowPairConfirm(clientName, ip, pin)));
+            }
+            else
+            {
+                result = ShowPairConfirm(clientName, ip, pin);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("配对确认弹窗异常: " + ex.Message);
+            result = false;
+        }
+        Log.Info($"配对确认 {clientName} ({ip}): {(result ? "允许" : "拒绝")}");
+        return result;
+    }
+
+    private static bool ShowPairConfirm(string clientName, string ip, string pin)
+    {
+        using var dlg = new PairConfirmDialog(clientName, ip, pin);
+        return dlg.ShowDialog() == DialogResult.OK;
     }
 
     // ---------------- 通用 ----------------
@@ -648,6 +979,7 @@ internal sealed class TrayApp : ApplicationContext
         try { if (_remote) ExitRemote("程序退出"); } catch { }
         try { _reconnectTimer?.Dispose(); } catch { }
         try { _clipboard?.Dispose(); } catch { }
+        try { _touchpad?.Dispose(); } catch { }
         try { _capture?.Dispose(); } catch { }
         try { _sender?.Dispose(); } catch { }
         try { if (_client != null) _ = _client.DisposeAsync().AsTask(); } catch { }

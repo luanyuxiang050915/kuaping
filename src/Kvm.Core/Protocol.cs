@@ -25,6 +25,10 @@ public enum MessageType : byte
     ControlState = 0x17,
     ClipText = 0x18,
     ClipImage = 0x19,
+    FileBegin = 0x1A,
+    FileChunk = 0x1B,
+    FileEnd = 0x1C,
+    EdgeCross = 0x1D,
 }
 
 public enum MouseButtonId : byte
@@ -113,6 +117,36 @@ public static class Frames
         return 6;
     }
 
+    /// <summary>文件开始：负载 = [uint16 名称长度][UTF8 名称][int64 字节数]。</summary>
+    public static int WriteFileBegin(Span<byte> dst, string fileName, long size)
+    {
+        var name = Encoding.UTF8.GetBytes(fileName ?? "");
+        if (name.Length > 512) name = name[..512];
+        int payload = 2 + name.Length + 8;
+        WriteHeader(dst, MessageType.FileBegin, payload);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(5), (ushort)name.Length);
+        name.CopyTo(dst.Slice(7));
+        BinaryPrimitives.WriteInt64LittleEndian(dst.Slice(7 + name.Length), size);
+        return HeaderSize + payload;
+    }
+
+    /// <summary>文件分块头：返回 5 + dataLength，调用方把数据拷到 5 之后。</summary>
+    public static int WriteFileChunkHeader(Span<byte> dst, int dataLength)
+    {
+        WriteHeader(dst, MessageType.FileChunk, dataLength);
+        return HeaderSize + dataLength;
+    }
+
+    public static int WriteFileEnd(Span<byte> dst) => WriteHeader(dst, MessageType.FileEnd, 0);
+
+    /// <summary>边缘穿越：direction 0 = 笔记本进入台式机（放置台式机光标），1 = 台式机退回笔记本。</summary>
+    public static int WriteEdgeCross(Span<byte> dst, byte direction)
+    {
+        WriteHeader(dst, MessageType.EdgeCross, 1);
+        dst[5] = direction;
+        return 6;
+    }
+
     // ---- 解码 ----
 
     public static KeyEvent ReadKey(ReadOnlySpan<byte> p)
@@ -156,6 +190,17 @@ public static class Frames
         if (p.Length < 1) throw new InvalidDataException("Byte payload too short");
         return p[0];
     }
+
+    public static void ReadFileBegin(ReadOnlySpan<byte> p, out string fileName, out long size)
+    {
+        if (p.Length < 10) throw new InvalidDataException("FileBegin payload too short");
+        int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(p);
+        if (p.Length < 2 + nameLen + 8) throw new InvalidDataException("FileBegin payload truncated");
+        fileName = Encoding.UTF8.GetString(p.Slice(2, nameLen));
+        size = BinaryPrimitives.ReadInt64LittleEndian(p.Slice(2 + nameLen));
+    }
+
+    public static byte ReadEdgeCross(ReadOnlySpan<byte> p) => ReadByte(p);
 }
 
 public sealed class MessageBuilder

@@ -31,6 +31,12 @@ internal static class Native
 
     public const int WM_CLIPBOARDUPDATE = 0x031D;
 
+    public const int WM_POINTERUPDATE = 0x0245;
+    public const int WM_POINTERDOWN = 0x0246;
+    public const int WM_POINTERUP = 0x0247;
+    public const int WM_POINTERCAPTURECHANGED = 0x024C;
+    public const uint PT_TOUCHPAD = 0x00000005;
+
     public const uint LLKHF_EXTENDED = 0x01;
     public const uint LLKHF_INJECTED = 0x10;
     public const uint LLMHF_INJECTED = 0x01;
@@ -191,4 +197,68 @@ internal static class Native
 
     [DllImport("user32.dll")]
     public static extern uint GetClipboardSequenceNumber();
+
+    // ---------------- 触控板 WM_POINTER（Win11 精密触控板手势） ----------------
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int left;
+        public int top;
+        public int right;
+        public int bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINTER_INFO
+    {
+        public uint pointerType;
+        public uint pointerId;
+        public uint frameId;
+        public uint pointerFlags;
+        public IntPtr sourceDevice;
+        public IntPtr hwndTarget;
+        public POINT ptPixelLocation;
+        public POINT ptHimetricLocation;
+        public POINT ptPixelLocationRaw;
+        public POINT ptHimetricLocationRaw;
+        public uint dwTime;
+        public uint historyCount;
+        public int InputData;
+        public uint dwKeyStates;
+        public ulong PerformanceCount;
+        public int ButtonChangeType;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetPointerInfo(uint pointerId, out POINTER_INFO pointerInfo);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetPointerDeviceRects(IntPtr device, out RECT pointerDeviceRect, out RECT displayRect);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    public static extern IntPtr GetProcAddress(IntPtr hModule, IntPtr ordinal);
+
+    /// <summary>
+    /// user32.dll 序号 2689：RegisterTouchpadCapableWindow（Win11 起才有，头文件里没有导出名，只能按序号取）。
+    /// 注册后系统会把触控板双指手势以 WM_POINTER 发给该窗口，而不是交给 ninput.dll 转成滚轮。
+    /// </summary>
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    public delegate bool RegisterTouchpadCapableDelegate(IntPtr hwnd, bool enable);
+
+    public static RegisterTouchpadCapableDelegate? TryGetRegisterTouchpadCapable()
+    {
+        try
+        {
+            var user32 = GetModuleHandle("user32.dll");
+            if (user32 == IntPtr.Zero) return null;
+            var proc = GetProcAddress(user32, new IntPtr(2689));
+            if (proc == IntPtr.Zero) return null;
+            return Marshal.GetDelegateForFunctionPointer<RegisterTouchpadCapableDelegate>(proc);
+        }
+        catch
+        {
+            return null;
+        }
+    }
 }
