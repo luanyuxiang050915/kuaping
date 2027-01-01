@@ -815,6 +815,36 @@ public static class Tests
         return Task.CompletedTask;
     }
 
+    /// <summary>老配置（没有 ConfigVersion、NaturalScroll=false）加载后应一次性迁移成自然滚动；之后用户手动改回传统方向要保留。</summary>
+    public static Task Config_Migrates_To_Natural_Scroll()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "kvm-cfg-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new ConfigStore(dir);
+            File.WriteAllText(store.FilePath, "{\"Role\":\"laptop\",\"TouchpadNaturalScroll\":false}");
+            var cfg = store.Load();
+            Check.True(cfg.TouchpadNaturalScroll, "老配置升级后应变成自然滚动");
+            Check.True(cfg.ConfigVersion == ConfigStore.CurrentConfigVersion, "迁移后应写入新版本号");
+
+            // 用户在菜单里手动关掉自然滚动（传统方向）并保存，重载后必须保持
+            cfg.TouchpadNaturalScroll = false;
+            store.Save(cfg);
+            var again = store.Load();
+            Check.True(!again.TouchpadNaturalScroll, "用户手动改回传统方向后不应被迁移覆盖");
+
+            // 全新安装默认就是自然滚动
+            var fresh = new ConfigStore(Path.Combine(dir, "fresh")).Load();
+            Check.True(fresh.TouchpadNaturalScroll, "新装默认应为自然滚动（内容跟手）");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+        return Task.CompletedTask;
+    }
+
     // ---------------- 文件传输与边缘穿越帧 ----------------
 
     public static Task Frame_File_And_Edge_Roundtrip()

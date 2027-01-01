@@ -706,7 +706,7 @@ internal sealed class TrayApp : ApplicationContext
         SaveConfig();
         _touchpadEngine?.Configure(_cfg.TouchpadScrollGain, 1.0, _cfg.TouchpadNaturalScroll);
         Notify(_cfg.TouchpadNaturalScroll ? "已开启触控板自然滚动" : "已关闭触控板自然滚动（传统方向）",
-            _cfg.TouchpadNaturalScroll ? "双指上下滑动时内容跟手移动" : "双指上滑 = 页面向下滚动");
+            _cfg.TouchpadNaturalScroll ? "双指上下滑动时内容跟手移动（和笔记本自带触控板一致）" : "双指上滑 = 页面向上滚动（回看前面的内容）");
     }
 
     private void TogglePinchZoom()

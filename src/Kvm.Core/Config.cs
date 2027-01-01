@@ -36,16 +36,22 @@ public sealed class KvmConfig
     public string LaptopEdge { get; set; } = "top";
     public string DesktopEdge { get; set; } = "bottom";
 
-    // 触控板手势：滚动灵敏度倍数；自然滚动（内容跟手）默认关，可在托盘菜单切换
+    // 触控板手势：滚动灵敏度倍数；自然滚动（内容跟手）默认开，与 Win11 触控板默认方向一致，可在托盘菜单切换
     public double TouchpadScrollGain { get; set; } = 1.0;
-    public bool TouchpadNaturalScroll { get; set; }
+    public bool TouchpadNaturalScroll { get; set; } = true;
 
     // 双指捏合/张开 → Ctrl+滚轮 缩放；觉得容易误触发可在托盘菜单关掉
     public bool TouchpadPinchZoom { get; set; } = true;
+
+    // 配置版本：2 起触控板滚动方向默认改为自然滚动（旧配置在加载时一次性迁移）
+    public int ConfigVersion { get; set; } = 1;
 }
 
 public sealed class ConfigStore
 {
+    /// <summary>当前配置版本。2：触控板滚动方向默认改为自然滚动（内容跟手）。</summary>
+    public const int CurrentConfigVersion = 2;
+
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
     public string Directory { get; }
@@ -64,7 +70,16 @@ public sealed class ConfigStore
         try
         {
             if (!File.Exists(FilePath)) return new KvmConfig();
-            return JsonSerializer.Deserialize<KvmConfig>(File.ReadAllText(FilePath)) ?? new KvmConfig();
+            var cfg = JsonSerializer.Deserialize<KvmConfig>(File.ReadAllText(FilePath)) ?? new KvmConfig();
+            if (cfg.ConfigVersion < CurrentConfigVersion)
+            {
+                // 一次性迁移：老配置里的「传统方向」是旧默认值，升级后统一改成自然滚动（内容跟手），
+                // 之后用户在托盘菜单里的手动选择会带着 ConfigVersion=2 存盘，不会再被覆盖
+                cfg.TouchpadNaturalScroll = true;
+                cfg.ConfigVersion = CurrentConfigVersion;
+                try { Save(cfg); } catch { }
+            }
+            return cfg;
         }
         catch
         {
