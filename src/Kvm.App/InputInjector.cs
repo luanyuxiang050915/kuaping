@@ -13,6 +13,7 @@ internal sealed class InputInjector : IInputSink
     private readonly bool[] _buttonsDown = new bool[5];
     private int _exitEdge = -1; // -1 = 不检测；否则为 (int)ScreenEdge
     private bool _edgeFired;
+    private int _wheelLogged;
 
     /// <summary>远程控制期间光标碰到设定的「返回边」时触发（笔记本应切回本机）。</summary>
     public event Action? EdgeExitReached;
@@ -98,6 +99,11 @@ internal sealed class InputInjector : IInputSink
             input.U.mi.dwFlags = horizontal ? Native.MOUSEEVENTF_HWHEEL : Native.MOUSEEVENTF_WHEEL;
             input.U.mi.mouseData = unchecked((uint)(int)delta);
             Send(input);
+            if (_wheelLogged < 15)
+            {
+                _wheelLogged++;
+                Log.Info($"注入滚轮#{_wheelLogged}: delta={delta} 横向={horizontal}");
+            }
         }
     }
 

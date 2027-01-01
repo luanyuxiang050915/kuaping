@@ -40,6 +40,7 @@ internal sealed class TrayApp : ApplicationContext
     private long _edgeBlockedUntil;
     private volatile bool _desktopRemote;
     private IntPtr _prevForeground;
+    private int _forwardedGestures;
 
     // 被控端
     private DesktopServer? _server;
@@ -217,6 +218,7 @@ internal sealed class TrayApp : ApplicationContext
             {
                 _desktopRemote = remote;
                 _injector?.SetEdgeExit(remote && _cfg.EdgeSwitch ? _cfg.DesktopEdge : null);
+                Log.Info($"远程控制状态: {remote}");
                 UpdateStatus();
                 if (remote) Notify("笔记本正在控制本机", "在笔记本上按热键即可切回");
             };
@@ -619,6 +621,12 @@ internal sealed class TrayApp : ApplicationContext
         if (!_remote) return;
         var sender = _sender;
         if (sender is null) return;
+
+        if (_forwardedGestures < 15)
+        {
+            _forwardedGestures++;
+            Log.Info($"转发手势到台式机#{_forwardedGestures}: {g}");
+        }
 
         switch (g)
         {
