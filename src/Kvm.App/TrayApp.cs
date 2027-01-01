@@ -343,6 +343,9 @@ internal sealed class TrayApp : ApplicationContext
         Ui(() => _touchpad?.SetActive(true));
         sender.EnqueueReleaseAll();
         sender.EnqueueControlState(true);
+        // 进入远程控制时让台式机把光标挪到「返回边」内侧（而不是留在上次退出时的屏幕底边/任务栏上），
+        // 否则滚轮会被任务栏吃掉，且稍一移动就误触发返回
+        if (_cfg.EdgeSwitch) sender.EnqueueEdgeCross(0);
         Log.Info("进入远程控制");
         UpdateStatus();
     }

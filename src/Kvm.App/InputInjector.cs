@@ -13,6 +13,7 @@ internal sealed class InputInjector : IInputSink
     private readonly bool[] _buttonsDown = new bool[5];
     private int _exitEdge = -1; // -1 = 不检测；否则为 (int)ScreenEdge
     private bool _edgeFired;
+    private long _edgeArmedAt;
     private int _wheelLogged;
 
     /// <summary>远程控制期间光标碰到设定的「返回边」时触发（笔记本应切回本机）。</summary>
@@ -31,17 +32,25 @@ internal sealed class InputInjector : IInputSink
         var e = ScreenEdges.ParseOrNull(edgeName);
         _exitEdge = e is null ? -1 : (int)e.Value;
         _edgeFired = false;
+        _edgeArmedAt = Environment.TickCount64 + 600; // 刚进入远程控制先给一点缓冲，避免光标本来就在边上立刻被弹回
     }
 
-    /// <summary>把台式机光标放到指定屏幕边缘中点（从笔记本穿越过来时的落点，向内缩进几像素）。</summary>
+    /// <summary>
+    /// 从笔记本穿越过来时把台式机光标放到指定边内侧。
+    /// 内缩距离取屏幕短边的 6.25%（至少 80px）：不能贴着边放，否则光标正好落在任务栏上，
+    /// 触控板滚轮会被任务栏吃掉（Windows 默认「悬停在非活动窗口上时滚动它」），而且稍一移动就会触发返回边。
+    /// </summary>
     public void PlaceCursorAtEdge(string edgeName)
     {
         if (!ScreenEdges.TryParse(edgeName, out var edge)) return;
         int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
         int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
-        var (x, y) = ScreenEdges.InsetPoint(edge, w, h);
+        int inset = Math.Max(80, Math.Min(w, h) / 16);
+        var (x, y) = ScreenEdges.InsetPoint(edge, w, h, inset);
         Native.SetCursorPos(x, y);
         _edgeFired = false;
+        _edgeArmedAt = Environment.TickCount64 + 800;
+        Log.Info($"台式机光标已放到{edgeName}边内侧: ({x},{y})，屏幕 {w}×{h}");
     }
 
     public void Key(in KeyEvent e)
@@ -67,6 +76,8 @@ internal sealed class InputInjector : IInputSink
             Send(input);
 
             if (_exitEdge >= 0 && !_edgeFired &&
+                Environment.TickCount64 >= _edgeArmedAt &&
+                IsMovingToward((ScreenEdge)_exitEdge, dx, dy) &&
                 Native.GetCursorPos(out var p) &&
                 ScreenEdges.IsAtEdge((ScreenEdge)_exitEdge, p.X, p.Y,
                     Native.GetSystemMetrics(Native.SM_CXSCREEN), Native.GetSystemMetrics(Native.SM_CYSCREEN)))
@@ -80,6 +91,15 @@ internal sealed class InputInjector : IInputSink
             try { EdgeExitReached?.Invoke(); } catch { }
         }
     }
+
+    /// <summary>只有朝该边方向移动才判定为「撞边返回」，避免光标本来就在边上时被误触发。</summary>
+    private static bool IsMovingToward(ScreenEdge edge, short dx, short dy) => edge switch
+    {
+        ScreenEdge.Top => dy < 0,
+        ScreenEdge.Bottom => dy > 0,
+        ScreenEdge.Left => dx < 0,
+        _ => dx > 0,
+    };
 
     public void MouseButton(MouseButtonId button, bool down)
     {
@@ -102,7 +122,8 @@ internal sealed class InputInjector : IInputSink
             if (_wheelLogged < 15)
             {
                 _wheelLogged++;
-                Log.Info($"注入滚轮#{_wheelLogged}: delta={delta} 横向={horizontal}");
+                Native.GetCursorPos(out var p);
+                Log.Info($"注入滚轮#{_wheelLogged}: delta={delta} 横向={horizontal} 光标=({p.X},{p.Y}) 前台窗口=0x{Native.GetForegroundWindow():X}");
             }
         }
     }

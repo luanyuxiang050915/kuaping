@@ -73,7 +73,8 @@ internal sealed class InputCapture : IDisposable
         if (!ScreenEdges.TryParse(edgeName, out var edge)) return;
         int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
         int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
-        var (x, y) = ScreenEdges.InsetPoint(edge, w, h);
+        // 内缩 32px：别贴着边放，否则退回来后鼠标轻微上移就会立刻又穿越过去
+        var (x, y) = ScreenEdges.InsetPoint(edge, w, h, 32);
         Native.SetCursorPos(x, y);
     }
 
