@@ -39,6 +39,7 @@ internal sealed class TrayApp : ApplicationContext
     private TouchpadGestureEngine? _touchpadEngine;
     private long _edgeBlockedUntil;
     private volatile bool _desktopRemote;
+    private IntPtr _prevForeground;
 
     // 被控端
     private DesktopServer? _server;
@@ -336,6 +337,7 @@ internal sealed class TrayApp : ApplicationContext
         _remote = true;
         _capture?.SetRemoteMode(true);
         TouchpadActivity.Clear();
+        _prevForeground = Native.GetForegroundWindow();
         Ui(() => _touchpad?.SetActive(true));
         sender.EnqueueReleaseAll();
         sender.EnqueueControlState(true);
@@ -347,7 +349,11 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (!_remote) return;
         _remote = false;
-        Ui(() => _touchpad?.SetActive(false));
+        Ui(() =>
+        {
+            _touchpad?.SetActive(false);
+            RestoreForeground();
+        });
         TouchpadActivity.Clear();
         _capture?.SetRemoteMode(false);
         // 退出后光标若落在触发边上（例如从顶边进入时保存的位置就是 y=0），往里挪一点，避免下一次鼠标移动立刻又穿越
@@ -361,6 +367,19 @@ internal sealed class TrayApp : ApplicationContext
         }
         Log.Info($"退出远程控制（{reason}）");
         UpdateStatus();
+    }
+
+    /// <summary>退出远程控制后把前台窗口还给进入前的那一个（触控板手势窗口抢过焦点）。</summary>
+    private void RestoreForeground()
+    {
+        var fg = _prevForeground;
+        _prevForeground = IntPtr.Zero;
+        if (fg == IntPtr.Zero || !Native.IsWindow(fg)) return;
+        try
+        {
+            if (Native.GetForegroundWindow() != fg) Native.SetForegroundWindow(fg);
+        }
+        catch { }
     }
 
     /// <summary>光标碰到笔记本设定的边缘（默认屏幕顶部）：进入远程控制接管台式机。</summary>

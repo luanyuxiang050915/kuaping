@@ -78,6 +78,13 @@ internal static class SelfTest
             Check("剪贴板监听注册", false, ex.Message);
         }
 
+        // 触控板手势 API（Win11）：取到 RegisterTouchpadCapableWindow 才能把多指手势以 WM_POINTER 发给手势窗口
+        var (pads, total) = Native.CountTouchpadDevices();
+        var reg = Native.TryGetRegisterTouchpadCapable();
+        Check("触控板手势 API", reg != null,
+            $"Windows build {Environment.OSVersion.Version.Build}，RegisterTouchpadCapableWindow={Native.RegisterTouchpadCapableSource}，" +
+            $"指针设备 {total} 个（触控板 {pads} 个）");
+
         foreach (var line in lines) Log.Info("[自检] " + line);
         try
         {

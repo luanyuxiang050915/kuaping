@@ -204,11 +204,11 @@ internal sealed class InputCapture : IDisposable
                 bool injected = (info.flags & Native.LLMHF_INJECTED) != 0;
 
                 // 触控板手势已由 TouchpadOverlay + 手势引擎处理时，若钩子还看到同一手势合成的滚轮/右键/中键就吞掉，避免重复。
-                // 左键不吞：单指轻触/按压仍由系统正常合成左键，交给下面原样转发。
-                if (injected && TouchpadActivity.IsRecent(300) &&
+                // 滚轮不看注入标志（窗口兜底路径与钩子可能同时看到同一个滚轮）；左键不吞：单指轻触/按压仍由系统正常合成左键。
+                if (TouchpadActivity.IsRecent(300) &&
                     (msg == Native.WM_MOUSEWHEEL || msg == Native.WM_MOUSEHWHEEL ||
-                     msg == Native.WM_RBUTTONDOWN || msg == Native.WM_RBUTTONUP ||
-                     msg == Native.WM_MBUTTONDOWN || msg == Native.WM_MBUTTONUP))
+                     (injected && (msg == Native.WM_RBUTTONDOWN || msg == Native.WM_RBUTTONUP ||
+                                   msg == Native.WM_MBUTTONDOWN || msg == Native.WM_MBUTTONUP))))
                     return (IntPtr)1;
 
                 // 远程模式下连「注入」的鼠标事件也一并接管（系统/触控板合成的滚轮、点击带 LLMHF_INJECTED 标记）。

@@ -189,6 +189,27 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetFocus(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool BringWindowToTop(IntPtr hWnd);
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool AddClipboardFormatListener(IntPtr hwnd);
 
@@ -236,15 +257,58 @@ internal static class Native
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool GetPointerDeviceRects(IntPtr device, out RECT pointerDeviceRect, out RECT displayRect);
 
+    [StructLayout(LayoutKind.Explicit, Size = 1080)]
+    public struct POINTER_DEVICE_INFO
+    {
+        [FieldOffset(0)] public uint displayOrientation;
+        [FieldOffset(8)] public IntPtr device;
+        [FieldOffset(16)] public uint pointerDeviceType; // 4 = POINTER_DEVICE_TYPE_TOUCH_PAD
+        [FieldOffset(24)] public IntPtr monitor;
+        [FieldOffset(32)] public uint startingCursorId;
+        [FieldOffset(36)] public ushort maxActiveContacts;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetPointerDevices(ref uint deviceCount, [Out] POINTER_DEVICE_INFO[]? devices);
+
+    /// <summary>枚举系统里的触控板指针设备（诊断用）。返回 (触控板数, 指针设备总数)。</summary>
+    public static (int Touchpads, int Total) CountTouchpadDevices()
+    {
+        try
+        {
+            uint count = 0;
+            GetPointerDevices(ref count, null);
+            if (count == 0) return (0, 0);
+            if (count > 32) count = 32;
+            var arr = new POINTER_DEVICE_INFO[count];
+            if (!GetPointerDevices(ref count, arr)) return (0, 0);
+            int pads = 0;
+            for (int i = 0; i < count; i++)
+                if (arr[i].pointerDeviceType == 4) pads++;
+            return (pads, (int)count);
+        }
+        catch
+        {
+            return (0, 0);
+        }
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     public static extern IntPtr GetProcAddress(IntPtr hModule, IntPtr ordinal);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    public static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
     /// <summary>
-    /// user32.dll 序号 2689：RegisterTouchpadCapableWindow（Win11 起才有，头文件里没有导出名，只能按序号取）。
-    /// 注册后系统会把触控板双指手势以 WM_POINTER 发给该窗口，而不是交给 ninput.dll 转成滚轮。
+    /// user32.dll 的 RegisterTouchpadCapableWindow（Win11 起才有）。
+    /// 头文件没有声明它，不同版本导出方式不同：Win11 24H2/25H2 等按名字导出（序号 1188），
+    /// 也有按序号导出的说法（2689）。所以先按名字取，失败再依次试序号 1188、2689。
+    /// 注册后系统会把触控板多指手势以 WM_POINTER 发给该窗口，而不是交给 ninput.dll 转成滚轮。
     /// </summary>
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     public delegate bool RegisterTouchpadCapableDelegate(IntPtr hwnd, bool enable);
+
+    public static string RegisterTouchpadCapableSource { get; private set; } = "不可用";
 
     public static RegisterTouchpadCapableDelegate? TryGetRegisterTouchpadCapable()
     {
@@ -252,12 +316,30 @@ internal static class Native
         {
             var user32 = GetModuleHandle("user32.dll");
             if (user32 == IntPtr.Zero) return null;
-            var proc = GetProcAddress(user32, new IntPtr(2689));
-            if (proc == IntPtr.Zero) return null;
+
+            IntPtr proc = GetProcAddress(user32, "RegisterTouchpadCapableWindow");
+            string source = "按名字导出";
+            if (proc == IntPtr.Zero)
+            {
+                proc = GetProcAddress(user32, new IntPtr(1188));
+                source = "序号 1188";
+            }
+            if (proc == IntPtr.Zero)
+            {
+                proc = GetProcAddress(user32, new IntPtr(2689));
+                source = "序号 2689";
+            }
+            if (proc == IntPtr.Zero)
+            {
+                RegisterTouchpadCapableSource = "不可用";
+                return null;
+            }
+            RegisterTouchpadCapableSource = source;
             return Marshal.GetDelegateForFunctionPointer<RegisterTouchpadCapableDelegate>(proc);
         }
         catch
         {
+            RegisterTouchpadCapableSource = "不可用";
             return null;
         }
     }
