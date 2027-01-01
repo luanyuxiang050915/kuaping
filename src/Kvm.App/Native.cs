@@ -257,6 +257,25 @@ internal static class Native
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool GetPointerDeviceRects(IntPtr device, out RECT pointerDeviceRect, out RECT displayRect);
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINTER_TOUCH_INFO
+    {
+        public POINTER_INFO pointerInfo;
+        public uint touchFlags;
+        public uint touchMask;
+        public RECT contactArea;
+        public RECT contactAreaRaw;
+        public uint orientation;
+        public uint pressure;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetPointerFrameTouchpadInfo(uint pointerId, ref uint pointerCount,
+        [Out] POINTER_TOUCH_INFO[]? touchpadInfo);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SkipPointerFrameMessages(uint pointerId);
+
     [StructLayout(LayoutKind.Explicit, Size = 1080)]
     public struct POINTER_DEVICE_INFO
     {

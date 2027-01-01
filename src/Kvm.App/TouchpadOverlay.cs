@@ -25,9 +25,14 @@ internal sealed class TouchpadOverlay : Form
     private bool _active;
     private long _pointerMessages;
     private long _wheelMessages;
+    private long _gesturesTotal;
     private bool _loggedPointer;
     private bool _loggedWheel;
     private bool _loggedForeignPointerType;
+    private int _samplesLogged;
+    private int _gesturesLogged;
+    private bool _framePathLogged;
+    private bool _frameUnavailableLogged;
 
     /// <summary>手势回调（UI 线程）：滚动 / 缩放 / 三指滑动 / 多指轻触。</summary>
     public event Action<TouchpadGesture>? Gesture;
@@ -99,7 +104,7 @@ internal sealed class TouchpadOverlay : Form
                     try { _register!(Handle, false); } catch { }
                 }
                 Hide();
-                Log.Info($"本次远程：触控板指针消息 {PointerMessageCount} 条，窗口滚轮消息 {WheelMessageCount} 条");
+                Log.Info($"本次远程：触控板指针消息 {PointerMessageCount} 条，窗口滚轮消息 {WheelMessageCount} 条，识别出手势 {Interlocked.Read(ref _gesturesTotal)} 个");
             }
         }
         catch (Exception ex)
@@ -200,15 +205,34 @@ internal sealed class TouchpadOverlay : Form
                 _loggedPointer = true;
                 Log.Info($"触控板手势窗口收到首条 WM_POINTER（msg=0x{msg:X}，pointerId={pointerId}，计数={n}）");
             }
-
-            if (msg == Native.WM_POINTERUP)
+            if (_samplesLogged < 30)
             {
-                _contacts.Remove(pointerId);
-                _ranges.Remove(pointerId);
+                _samplesLogged++;
+                Log.Info($"指针样本#{_samplesLogged}: msg=0x{msg:X} id={pointerId} frame={info.frameId} flags=0x{info.pointerFlags:X} " +
+                         $"px=({info.ptPixelLocation.X},{info.ptPixelLocation.Y}) " +
+                         $"himetric=({info.ptHimetricLocation.X},{info.ptHimetricLocation.Y}) " +
+                         $"raw=({info.ptHimetricLocationRaw.X},{info.ptHimetricLocationRaw.Y})");
             }
-            else
+
+            // 优先按「帧」取全部触点（官方做法）：一帧只处理一次，避免同一帧多条消息重复计算
+            if (!TryApplyFrame(pointerId, msg))
             {
-                _contacts[pointerId] = Normalize(pointerId, in info);
+                if (msg == Native.WM_POINTERUP)
+                {
+                    _contacts.Remove(pointerId);
+                    _ranges.Remove(pointerId);
+                }
+                else
+                {
+                    _contacts[pointerId] = Normalize(pointerId, in info);
+                }
+            }
+
+            if (_samplesLogged <= 30)
+            {
+                var parts = new List<string>(_contacts.Count);
+                foreach (var kv in _contacts) parts.Add($"{kv.Key}=({kv.Value.X:F3},{kv.Value.Y:F3})");
+                Log.Info($"  触点 {_contacts.Count} 个: {string.Join(" ", parts)}");
             }
 
             var events = _engine.Update(_contacts, Environment.TickCount64);
@@ -220,8 +244,71 @@ internal sealed class TouchpadOverlay : Form
         }
     }
 
+    /// <summary>用 GetPointerFrameTouchpadInfo 取当前帧的全部触点并跳过同帧剩余消息。返回 false 时调用方退回逐条处理。</summary>
+    private bool TryApplyFrame(uint pointerId, int msg)
+    {
+        try
+        {
+            uint count = 0;
+            if (!Native.GetPointerFrameTouchpadInfo(pointerId, ref count, null))
+            {
+                if (!_frameUnavailableLogged)
+                {
+                    _frameUnavailableLogged = true;
+                    Log.Info($"GetPointerFrameTouchpadInfo 不可用（错误码 {Marshal.GetLastWin32Error()}），退回逐条处理指针消息");
+                }
+                return false;
+            }
+            if (count == 0)
+            {
+                if (msg != Native.WM_POINTERUP) return false;
+                _contacts.Clear();
+                Native.SkipPointerFrameMessages(pointerId);
+                return true;
+            }
+            if (count > 16) count = 16;
+            var arr = new Native.POINTER_TOUCH_INFO[count];
+            uint got = count;
+            if (!Native.GetPointerFrameTouchpadInfo(pointerId, ref got, arr)) return false;
+
+            _contacts.Clear();
+            for (int i = 0; i < got; i++)
+            {
+                var pi = arr[i].pointerInfo;
+                if (pi.pointerType != Native.PT_TOUCHPAD) continue;
+                _contacts[pi.pointerId] = Normalize(pi.pointerId, in pi);
+            }
+            if (!_framePathLogged)
+            {
+                _framePathLogged = true;
+                Log.Info($"已改用整帧处理触控板指针（首帧 {got} 个触点）");
+            }
+            Native.SkipPointerFrameMessages(pointerId);
+            return true;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            if (!_frameUnavailableLogged)
+            {
+                _frameUnavailableLogged = true;
+                Log.Info("当前系统没有 GetPointerFrameTouchpadInfo，退回逐条处理指针消息");
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void Raise(TouchpadGesture gesture)
     {
+        Interlocked.Increment(ref _gesturesTotal);
+        if (_gesturesLogged < 20)
+        {
+            _gesturesLogged++;
+            Log.Info($"手势#{_gesturesLogged}: {gesture}");
+        }
         try { Gesture?.Invoke(gesture); }
         catch (Exception ex) { Log.Error("触控板手势处理异常", ex); }
     }
@@ -234,20 +321,36 @@ internal sealed class TouchpadOverlay : Form
             r = QueryRange(info.sourceDevice);
             _ranges[pointerId] = r;
         }
-        float x = (info.ptHimetricLocation.X - r.X0) / r.W;
-        float y = (info.ptHimetricLocation.Y - r.Y0) / r.H;
+        int hx = info.ptHimetricLocation.X;
+        int hy = info.ptHimetricLocation.Y;
+        if (hx == 0 && hy == 0 && (info.ptHimetricLocationRaw.X != 0 || info.ptHimetricLocationRaw.Y != 0))
+        {
+            // 个别驱动只在 Raw 字段填真实坐标
+            hx = info.ptHimetricLocationRaw.X;
+            hy = info.ptHimetricLocationRaw.Y;
+        }
+        float x = (hx - r.X0) / r.W;
+        float y = (hy - r.Y0) / r.H;
         return new TouchpadPoint(Math.Clamp(x, 0f, 1f), Math.Clamp(y, 0f, 1f));
     }
 
     private static (float X0, float Y0, float W, float H) QueryRange(IntPtr device)
     {
-        if (device != IntPtr.Zero &&
-            Native.GetPointerDeviceRects(device, out var dev, out _) &&
-            dev.right > dev.left && dev.bottom > dev.top)
+        if (device != IntPtr.Zero && Native.GetPointerDeviceRects(device, out var dev, out var disp))
         {
-            return (dev.left, dev.top, dev.right - dev.left, dev.bottom - dev.top);
+            float w = dev.right - dev.left;
+            float h = dev.bottom - dev.top;
+            // himetric 单位 0.01mm：正常触控板宽 20~600mm、高 15~500mm，超出说明取到的范围不可信
+            bool sane = w >= 2000 && w <= 60000 && h >= 1500 && h <= 50000;
+            Log.Info($"触控板设备范围: left={dev.left} top={dev.top} right={dev.right} bottom={dev.bottom}（{w}×{h} himetric），" +
+                     $"屏幕 {disp.left},{disp.top},{disp.right},{disp.bottom} → {(sane ? "采用设备范围" : "范围异常，改用默认 100mm×60mm")}");
+            if (sane) return (dev.left, dev.top, w, h);
         }
-        return (0f, 0f, 10000f, 6000f); // 取不到设备范围时按 100mm × 60mm 触控板兜底（himetric 单位 0.01mm）
+        else
+        {
+            Log.Info("GetPointerDeviceRects 调用失败，改用默认触控板范围 100mm×60mm");
+        }
+        return (0f, 0f, 10000f, 6000f);
     }
 
     private void ResetContacts()
