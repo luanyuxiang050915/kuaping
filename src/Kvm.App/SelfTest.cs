@@ -24,6 +24,9 @@ internal static class SelfTest
         var fileVer = typeof(AppInfo).Assembly.GetName().Version;
         Check("程序版本", AppInfo.Version != "0.0.0", $"跨屏键鼠 v{AppInfo.Version}（文件版本 {fileVer?.ToString(3) ?? "?"}）");
 
+        bool vd = VirtualDesktop.IsAvailable;
+        Check("虚拟桌面接口", vd, vd ? "IVirtualDesktopManager 可用" : "不可用：退出远程时不切回旧桌面的保护会退化为旧行为");
+
         int size = Marshal.SizeOf<Native.INPUT>();
         int expected = IntPtr.Size == 8 ? 40 : 28;
         Check("INPUT 结构大小", size == expected, $"{size} 字节，期望 {expected}");

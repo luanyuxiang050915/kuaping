@@ -23,6 +23,7 @@ internal sealed class TouchpadOverlay : Form
     private readonly Native.RegisterTouchpadCapableDelegate? _register;
     private readonly bool _supported;
     private bool _active;
+    private long _lastFollowTry;
     private long _pointerMessages;
     private long _wheelMessages;
     private long _gesturesTotal;
@@ -84,6 +85,10 @@ internal sealed class TouchpadOverlay : Form
         {
             if (on)
             {
+                // 手势窗口可能还留在之前的虚拟桌面（启动时所在的桌面）：先挪到当前桌面，
+                // 否则 Show/SetForegroundWindow 会把整个虚拟桌面切回去
+                if (!VirtualDesktop.IsWindowOnCurrentDesktop(Handle) && VirtualDesktop.MoveToCurrentDesktop(Handle))
+                    Log.Info("触控板手势窗口已移到当前虚拟桌面");
                 Bounds = SystemInformation.VirtualScreen;
                 Show();
                 ActivateOverlay();
@@ -110,6 +115,30 @@ internal sealed class TouchpadOverlay : Form
         catch (Exception ex)
         {
             Log.Warn("切换触控板手势窗口失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 远程期间用户用四指滑动切换了虚拟桌面：手势窗口跟到当前桌面并重新拿到前台，
+    /// 否则窗口不在当前桌面，系统的 WM_POINTER 不会发给它（双指手势失效）。
+    /// 由 UI 线程定时调用（约 600ms 一次），每 1.5 秒最多尝试一次。
+    /// </summary>
+    public void FollowCurrentDesktop()
+    {
+        if (!_active) return;
+        try
+        {
+            if (VirtualDesktop.IsWindowOnCurrentDesktop(Handle)) return;
+            long now = Environment.TickCount64;
+            if (now - _lastFollowTry < 1500) return;
+            _lastFollowTry = now;
+            if (!VirtualDesktop.MoveToCurrentDesktop(Handle)) return;
+            ActivateOverlay();
+            Log.Info($"虚拟桌面已切换：触控板手势窗口已跟到当前桌面（前台={Native.GetForegroundWindow() == Handle}）");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("跟随虚拟桌面失败: " + ex.Message);
         }
     }
 

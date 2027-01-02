@@ -29,6 +29,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ToolStripMenuItem _miEdgeSwitch = new();
     private readonly ToolStripMenuItem _miNaturalScroll = new();
     private readonly ToolStripMenuItem _miPinchZoom = new();
+    private System.Windows.Forms.Timer? _desktopFollow;
     private readonly ToolStripMenuItem _miSendFile = new();
     private readonly ToolStripMenuItem _miAutoStart = new();
 
@@ -362,7 +363,11 @@ internal sealed class TrayApp : ApplicationContext
         _capture?.SetRemoteMode(true);
         TouchpadActivity.Clear();
         _prevForeground = Native.GetForegroundWindow();
-        Ui(() => _touchpad?.SetActive(true));
+        Ui(() =>
+        {
+            _touchpad?.SetActive(true);
+            StartDesktopFollow();
+        });
         sender.EnqueueReleaseAll();
         sender.EnqueueControlState(true);
         // 边缘穿越进入：把笔记本光标此刻的横向比例发给台式机，让它把光标放到台式机屏幕上等比例的位置（左边→左边）。
@@ -380,6 +385,7 @@ internal sealed class TrayApp : ApplicationContext
         Ui(() =>
         {
             _touchpad?.SetActive(false);
+            StopDesktopFollow();
             RestoreForeground();
         });
         TouchpadActivity.Clear();
@@ -404,6 +410,13 @@ internal sealed class TrayApp : ApplicationContext
         if (fg == IntPtr.Zero || !Native.IsWindow(fg)) return;
         try
         {
+            // 远程期间用户可能用四指滑动切到了别的虚拟桌面：此时绝不能激活旧桌面上的窗口，
+            // 否则 Windows 会把整个虚拟桌面切回去（表现：光标一回到笔记本，桌面就被切走了）
+            if (!VirtualDesktop.IsWindowOnCurrentDesktop(fg))
+            {
+                Log.Info("前台窗口在其它虚拟桌面，跳过恢复前台（保留用户当前所在桌面）");
+                return;
+            }
             if (Native.GetForegroundWindow() != fg) Native.SetForegroundWindow(fg);
         }
         catch { }
@@ -716,6 +729,21 @@ internal sealed class TrayApp : ApplicationContext
         for (int i = keys.Length - 1; i >= 0; i--)
             sender.EnqueueKey(new KeyEvent(false, keys[i].Extended, keys[i].Vk, 0));
     }
+
+    // ---------------- 虚拟桌面跟随（远程期间四指滑动切了桌面，手势窗口要跟过去） ----------------
+
+    private void StartDesktopFollow()
+    {
+        if (_isDesktop) return;
+        if (_desktopFollow is null)
+        {
+            _desktopFollow = new System.Windows.Forms.Timer { Interval = 600 };
+            _desktopFollow.Tick += (_, _) => _touchpad?.FollowCurrentDesktop();
+        }
+        _desktopFollow.Start();
+    }
+
+    private void StopDesktopFollow() => _desktopFollow?.Stop();
 
     private void ToggleNaturalScroll()
     {
@@ -1038,6 +1066,7 @@ internal sealed class TrayApp : ApplicationContext
         Log.Info("退出");
         try { if (_remote) ExitRemote("程序退出"); } catch { }
         try { _reconnectTimer?.Dispose(); } catch { }
+        try { _desktopFollow?.Dispose(); } catch { }
         try { _clipboard?.Dispose(); } catch { }
         try { _touchpad?.Dispose(); } catch { }
         try { _capture?.Dispose(); } catch { }
