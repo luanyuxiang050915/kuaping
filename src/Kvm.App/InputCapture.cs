@@ -29,6 +29,8 @@ internal sealed class InputCapture : IDisposable
     private int _savedX;
     private int _savedY;
     private bool _cursorHidden;
+    private readonly object _cursorLock = new();
+    private readonly AutoResetEvent _cursorDone = new(false);
 
     public event Action? ToggleRequested;
     public event Action? EdgeEnterRequested;
@@ -67,8 +69,7 @@ internal sealed class InputCapture : IDisposable
         _edgeEnter = e is null ? -1 : (int)e.Value;
     }
 
-    // 退出远程改为 RestoreCursorPosition：回到进入前的位置，仅在贴着触发边时才内缩
-
+    // 退出远程时：光标先回到进入前的位置（仅贴着触发边才内缩），再恢复显示，避免看到光标闪到屏幕中心
 
     /// <summary>进入远程控制前保存的本机光标位置（虚拟屏坐标）。</summary>
     public (int X, int Y) SavedCursor => (_savedX, _savedY);
@@ -81,19 +82,14 @@ internal sealed class InputCapture : IDisposable
         return Math.Clamp(_savedX / (float)(w - 1), 0f, 1f);
     }
 
-    /// <summary>
-    /// 退出远程控制后把光标放回进入前的位置：SetRemoteMode(false) 已经恢复过原坐标，
-    /// 这里只在该坐标正好贴着触发边时沿该轴向内缩一点（默认 32px），避免退回来后轻轻一推又穿越过去。
-    /// 不贴边就原样保留（热键切换回来也是原来那个位置）。
-    /// </summary>
-    public void RestoreCursorPosition(string? edgeName, int inset = 32)
+    /// <summary>退出远程时最终要落的光标位置：进入前的位置；若正好贴着触发边，沿该轴向内缩 inset 像素。</summary>
+    private (int X, int Y) ExitPoint(string? edgeName, int inset = 32)
     {
-        if (!Native.GetCursorPos(out var p)) return;
-        int x = p.X, y = p.Y;
+        int x = _savedX, y = _savedY;
         if (ScreenEdges.TryParse(edgeName, out var edge))
         {
-            int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
-            int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+            int w = _screenW > 1 ? _screenW : Native.GetSystemMetrics(Native.SM_CXSCREEN);
+            int h = _screenH > 1 ? _screenH : Native.GetSystemMetrics(Native.SM_CYSCREEN);
             switch (edge)
             {
                 case ScreenEdge.Top: if (y <= 1) y = Math.Min(inset, Math.Max(0, h - 1)); break;
@@ -102,11 +98,17 @@ internal sealed class InputCapture : IDisposable
                 case ScreenEdge.Right: if (x >= w - 2) x = Math.Max(0, w - 1 - inset); break;
             }
         }
-        if (x != p.X || y != p.Y) Native.SetCursorPos(x, y);
-        Log.Info($"笔记本光标恢复到进入前位置: ({x},{y})（进入前 ({_savedX},{_savedY})）");
+        return (x, y);
     }
 
-    public void SetRemoteMode(bool on)
+    /// <summary>
+    /// 切换远程/本机模式。
+    /// 进入：先隐藏光标，再把光标挪到屏幕中心锚点（否则本机模式会看到光标跳到中心）；
+    /// 退出（exitEdgeName 为触发边）：先把光标归位到进入前的位置，再恢复显示（否则会看到光标在中心闪一下）。
+    /// 光标位置与 _remote 的修改都在 _cursorLock 里，钩子线程的「归中」也要拿同一把锁并复查 _remote，
+    /// 避免退出瞬间钩子线程把刚归位的光标又拉回中心。
+    /// </summary>
+    public void SetRemoteMode(bool on, string? exitEdgeName = null)
     {
         if (on == _remote) return;
 
@@ -119,25 +121,35 @@ internal sealed class InputCapture : IDisposable
             Native.GetCursorPos(out var cur);
             _savedX = cur.X;
             _savedY = cur.Y;
-            Native.SetCursorPos(_anchorX, _anchorY);
-            _remote = true;
-            PostCursorVisibility(true);
+            PostCursorVisibility(true, wait: true);
+            lock (_cursorLock)
+            {
+                _remote = true;
+                Native.SetCursorPos(_anchorX, _anchorY);
+            }
             ReleaseLocalModifiers();
         }
         else
         {
-            _remote = false;
+            var (x, y) = ExitPoint(exitEdgeName);
+            lock (_cursorLock)
+            {
+                _remote = false;
+                Native.SetCursorPos(x, y);
+            }
             PostCursorVisibility(false);
-            Native.SetCursorPos(_savedX, _savedY);
+            Log.Info($"笔记本光标恢复到进入前位置: ({x},{y})（进入前 ({_savedX},{_savedY})）");
         }
     }
 
-    /// <summary>光标的显示/隐藏必须在安装钩子的线程上成对调用，否则计数不归零。</summary>
-    private void PostCursorVisibility(bool hide)
+    /// <summary>光标的显示/隐藏必须在安装钩子的线程上成对调用，否则计数不归零。wait=true 时等到钩子线程处理完再返回。</summary>
+    private void PostCursorVisibility(bool hide, bool wait = false)
     {
         if (_threadId != 0 && _threadId != Native.GetCurrentThreadId())
         {
+            if (wait) _cursorDone.Reset();
             Native.PostThreadMessage(_threadId, Native.WM_KVM_CURSOR, (IntPtr)(hide ? 1 : 0), IntPtr.Zero);
+            if (wait) _cursorDone.WaitOne(200);
         }
         else
         {
@@ -172,6 +184,7 @@ internal sealed class InputCapture : IDisposable
             if (msg.message == Native.WM_KVM_CURSOR && msg.hwnd == IntPtr.Zero)
             {
                 SetCursorHidden(msg.wParam != UIntPtr.Zero);
+                _cursorDone.Set();
                 continue;
             }
 
@@ -257,7 +270,11 @@ internal sealed class InputCapture : IDisposable
                                     (short)Math.Clamp(dy, short.MinValue, short.MaxValue));
                             }
                             catch { }
-                            Native.SetCursorPos(_anchorX, _anchorY);
+                            lock (_cursorLock)
+                            {
+                                // 退出远程的瞬间 _remote 已被置 false：此时不能再把光标拉回中心，否则退出后光标会停在屏幕中心
+                                if (_remote) Native.SetCursorPos(_anchorX, _anchorY);
+                            }
                         }
                         return (IntPtr)1;
                     }
@@ -343,5 +360,6 @@ internal sealed class InputCapture : IDisposable
         if (_threadId != 0) Native.PostThreadMessage(_threadId, Native.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
         try { _thread?.Join(2000); } catch { }
         try { _ready.Dispose(); } catch { }
+        try { _cursorDone.Dispose(); } catch { }
     }
 }

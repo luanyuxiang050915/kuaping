@@ -383,9 +383,8 @@ internal sealed class TrayApp : ApplicationContext
             RestoreForeground();
         });
         TouchpadActivity.Clear();
-        _capture?.SetRemoteMode(false);
-        // 光标回到进入远程前的位置；只有该位置正好贴着触发边时才往里挪一点，避免立刻又穿越过去
-        _capture?.RestoreCursorPosition(_cfg.EdgeSwitch && !_isDesktop ? _cfg.LaptopEdge : null);
+        // 退出时先把光标归位到进入前的位置（贴触发边才内缩 32px），再恢复光标显示，避免看到光标闪到屏幕中心
+        _capture?.SetRemoteMode(false, _cfg.EdgeSwitch && !_isDesktop ? _cfg.LaptopEdge : null);
         _edgeBlockedUntil = Environment.TickCount64 + 800;
         var sender = _sender;
         if (sender != null)
