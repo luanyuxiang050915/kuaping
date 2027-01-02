@@ -18,8 +18,8 @@ internal sealed class InputInjector : IInputSink
     private int _lastX, _lastY;
     private bool _hasLastPos;
 
-    /// <summary>远程控制期间光标碰到设定的「返回边」时触发（笔记本应切回本机）。</summary>
-    public event Action? EdgeExitReached;
+    /// <summary>远程控制期间光标碰到设定的「返回边」时触发（参数为沿边比例 0..1，笔记本据此等比例放回光标）。</summary>
+    public event Action<float>? EdgeExitReached;
 
     public InputInjector()
     {
@@ -105,6 +105,7 @@ internal sealed class InputInjector : IInputSink
     public void MouseMove(short dx, short dy)
     {
         bool fire = false;
+        float ratio = -1f;
         lock (_gate)
         {
             var input = new Native.INPUT { type = Native.INPUT_MOUSE };
@@ -116,17 +117,25 @@ internal sealed class InputInjector : IInputSink
             if (_exitEdge >= 0 && !_edgeFired &&
                 Environment.TickCount64 >= _edgeArmedAt &&
                 IsMovingToward((ScreenEdge)_exitEdge, dx, dy) &&
-                Native.GetCursorPos(out var p) &&
-                ScreenEdges.IsAtEdge((ScreenEdge)_exitEdge, p.X, p.Y,
-                    Native.GetSystemMetrics(Native.SM_CXSCREEN), Native.GetSystemMetrics(Native.SM_CYSCREEN)))
+                Native.GetCursorPos(out var p))
             {
-                _edgeFired = true;
-                fire = true;
+                int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+                int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+                var edge = (ScreenEdge)_exitEdge;
+                if (ScreenEdges.IsAtEdge(edge, p.X, p.Y, w, h))
+                {
+                    _edgeFired = true;
+                    fire = true;
+                    // 沿边比例：上下边按 x 比例、左右边按 y 比例，笔记本据此把光标等比例放到自己的触发边上
+                    ratio = edge is ScreenEdge.Top or ScreenEdge.Bottom
+                        ? (w > 1 ? Math.Clamp(p.X / (float)(w - 1), 0f, 1f) : 0.5f)
+                        : (h > 1 ? Math.Clamp(p.Y / (float)(h - 1), 0f, 1f) : 0.5f);
+                }
             }
         }
         if (fire)
         {
-            try { EdgeExitReached?.Invoke(); } catch { }
+            try { EdgeExitReached?.Invoke(ratio); } catch { }
         }
     }
 

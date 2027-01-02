@@ -82,14 +82,21 @@ internal sealed class InputCapture : IDisposable
         return Math.Clamp(_savedX / (float)(w - 1), 0f, 1f);
     }
 
-    /// <summary>退出远程时最终要落的光标位置：进入前的位置；若正好贴着触发边，沿该轴向内缩 inset 像素。</summary>
-    private (int X, int Y) ExitPoint(string? edgeName, int inset = 32)
+    /// <summary>
+    /// 退出远程时最终要落的光标位置。
+    /// ratio >= 0：按台式机离开时的沿边比例，等比例落到笔记本触发边的对应位置（台式机从左边出去 → 笔记本也落左边）；
+    /// ratio &lt; 0：回到进入前保存的位置（热键退出、老版本对端等没有比例信息的情况）；贴触发边时沿该轴向内缩 inset 像素。
+    /// </summary>
+    private (int X, int Y) ExitPoint(string? edgeName, float ratio, int inset = 32)
     {
+        int w = _screenW > 1 ? _screenW : Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        int h = _screenH > 1 ? _screenH : Native.GetSystemMetrics(Native.SM_CYSCREEN);
+        if (ratio >= 0f && ScreenEdges.TryParse(edgeName, out var edge))
+            return ScreenEdges.InsetPointAt(edge, w, h, ratio, inset);
+
         int x = _savedX, y = _savedY;
-        if (ScreenEdges.TryParse(edgeName, out var edge))
+        if (ScreenEdges.TryParse(edgeName, out edge))
         {
-            int w = _screenW > 1 ? _screenW : Native.GetSystemMetrics(Native.SM_CXSCREEN);
-            int h = _screenH > 1 ? _screenH : Native.GetSystemMetrics(Native.SM_CYSCREEN);
             switch (edge)
             {
                 case ScreenEdge.Top: if (y <= 1) y = Math.Min(inset, Math.Max(0, h - 1)); break;
@@ -104,11 +111,12 @@ internal sealed class InputCapture : IDisposable
     /// <summary>
     /// 切换远程/本机模式。
     /// 进入：先隐藏光标，再把光标挪到屏幕中心锚点（否则本机模式会看到光标跳到中心）；
-    /// 退出（exitEdgeName 为触发边）：先把光标归位到进入前的位置，再恢复显示（否则会看到光标在中心闪一下）。
+    /// 退出（exitEdgeName 为触发边，exitRatio >= 0 为台式机离开时的沿边比例）：
+    /// 先把光标归位/按比例落位，再恢复显示（否则会看到光标在中心闪一下）。
     /// 光标位置与 _remote 的修改都在 _cursorLock 里，钩子线程的「归中」也要拿同一把锁并复查 _remote，
     /// 避免退出瞬间钩子线程把刚归位的光标又拉回中心。
     /// </summary>
-    public void SetRemoteMode(bool on, string? exitEdgeName = null)
+    public void SetRemoteMode(bool on, string? exitEdgeName = null, float exitRatio = -1f)
     {
         if (on == _remote) return;
 
@@ -131,14 +139,16 @@ internal sealed class InputCapture : IDisposable
         }
         else
         {
-            var (x, y) = ExitPoint(exitEdgeName);
+            var (x, y) = ExitPoint(exitEdgeName, exitRatio);
             lock (_cursorLock)
             {
                 _remote = false;
                 Native.SetCursorPos(x, y);
             }
             PostCursorVisibility(false);
-            Log.Info($"笔记本光标恢复到进入前位置: ({x},{y})（进入前 ({_savedX},{_savedY})）");
+            Log.Info(exitRatio >= 0f
+                ? $"笔记本光标已按比例放到{exitEdgeName}边内侧: ({x},{y})，台式机离开比例 {exitRatio:0.000}"
+                : $"笔记本光标恢复到进入前位置: ({x},{y})（进入前 ({_savedX},{_savedY})）");
         }
     }
 

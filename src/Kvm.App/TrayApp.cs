@@ -40,6 +40,7 @@ internal sealed class TrayApp : ApplicationContext
     private TouchpadOverlay? _touchpad;
     private TouchpadGestureEngine? _touchpadEngine;
     private long _edgeBlockedUntil;
+    private float _exitRatio = -1f; // 台式机边缘退出时带来的沿边比例（-1 = 无，热键退出/老对端）
     private volatile bool _desktopRemote;
     private IntPtr _prevForeground;
     private int _forwardedGestures;
@@ -360,6 +361,7 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _remote = true;
+        _exitRatio = -1f;
         _capture?.SetRemoteMode(true);
         TouchpadActivity.Clear();
         _prevForeground = Native.GetForegroundWindow();
@@ -389,8 +391,11 @@ internal sealed class TrayApp : ApplicationContext
             RestoreForeground();
         });
         TouchpadActivity.Clear();
-        // 退出时先把光标归位到进入前的位置（贴触发边才内缩 32px），再恢复光标显示，避免看到光标闪到屏幕中心
-        _capture?.SetRemoteMode(false, _cfg.EdgeSwitch && !_isDesktop ? _cfg.LaptopEdge : null);
+        // 退出时先把光标放好（边缘退出=按台式机离开的沿边比例等比例落位；热键退出=回到进入前位置），
+        // 再恢复光标显示，避免看到光标闪到屏幕中心
+        float exitRatio = _exitRatio;
+        _exitRatio = -1f;
+        _capture?.SetRemoteMode(false, _cfg.EdgeSwitch && !_isDesktop ? _cfg.LaptopEdge : null, exitRatio);
         _edgeBlockedUntil = Environment.TickCount64 + 800;
         var sender = _sender;
         if (sender != null)
@@ -431,10 +436,11 @@ internal sealed class TrayApp : ApplicationContext
         Ui(() => EnterRemote(viaEdge: true));
     }
 
-    /// <summary>台式机反馈：光标在台式机屏幕上碰到了返回边（direction==1），笔记本切回本机。</summary>
+    /// <summary>台式机反馈：光标在台式机屏幕上碰到了返回边（direction==1），笔记本切回本机，并按比例把光标落到笔记本触发边。</summary>
     private void OnClientEdgeCrossed(byte direction, float ratio)
     {
         if (direction != 1) return;
+        _exitRatio = ratio;
         Ui(() => ExitRemote("边缘穿越"));
     }
 
@@ -891,14 +897,14 @@ internal sealed class TrayApp : ApplicationContext
         _injector?.PlaceCursorAtEdge(_cfg.DesktopEdge, ratio);
     }
 
-    /// <summary>远程控制时台式机光标碰到了返回边：通知笔记本切回本机。</summary>
-    private void OnDesktopEdgeExitReached()
+    /// <summary>远程控制时台式机光标碰到了返回边：通知笔记本切回本机（带上台式机离开时的沿边比例）。</summary>
+    private void OnDesktopEdgeExitReached(float ratio)
     {
         if (!_cfg.EdgeSwitch || !_desktopRemote) return;
         var server = _server;
         if (server is not { HasClient: true }) return;
-        Log.Info("台式机光标到达返回边，通知笔记本切回");
-        _ = server.SendEdgeCrossAsync(1);
+        Log.Info($"台式机光标到达返回边，通知笔记本切回（沿边比例 {ratio:0.000}）");
+        _ = server.SendEdgeCrossAsync(1, ratio);
     }
 
     // ---------------- 配对确认 ----------------

@@ -1057,9 +1057,13 @@ public static class Tests
             Check.True(Math.Abs(serverEdges[0].Ratio - 0.25f) < 1e-6f, $"沿边比例应传到台式机（实际 {serverEdges[0].Ratio}）");
         }
 
-        Check.True(await f.Server.SendEdgeCrossAsync(1), "台式机发送 EdgeCross(1)");
+        Check.True(await f.Server.SendEdgeCrossAsync(1, 0.75f), "台式机发送 EdgeCross(1)（带沿边比例）");
         await Check.WaitUntil(() => { lock (clientEdges) return clientEdges.Count >= 1; }, "笔记本收到 EdgeCross(1)");
-        lock (clientEdges) Check.Equal((byte)1, clientEdges[0].Dir, "返回方向为 1");
+        lock (clientEdges)
+        {
+            Check.Equal((byte)1, clientEdges[0].Dir, "返回方向为 1");
+            Check.True(Math.Abs(clientEdges[0].Ratio - 0.75f) < 1e-6f, $"返回时的沿边比例应传到笔记本（实际 {clientEdges[0].Ratio}）");
+        }
 
         await res.Client.DisposeAsync();
         await Check.WaitUntil(() => !f.Server.HasClient, "断开后清理会话");
