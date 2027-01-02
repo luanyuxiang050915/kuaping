@@ -20,6 +20,7 @@ public sealed class InputSender : IDisposable
         public readonly MouseWheelEvent Wheel;
         public readonly bool State;
         public readonly byte Edge;
+        public readonly float Ratio;
 
         public Item(Kind kind)
         {
@@ -30,6 +31,7 @@ public sealed class InputSender : IDisposable
             Wheel = default;
             State = false;
             Edge = 0;
+            Ratio = -1f;
         }
 
         public Item(short dx, short dy) : this(Kind.Move) { Dx = dx; Dy = dy; }
@@ -37,7 +39,7 @@ public sealed class InputSender : IDisposable
         public Item(MouseButtonEvent b) : this(Kind.Button) { Button = b; }
         public Item(MouseWheelEvent w) : this(Kind.Wheel) { Wheel = w; }
         public Item(bool state) : this(Kind.ControlState) { State = state; }
-        public Item(byte edge) : this(Kind.EdgeCross) { Edge = edge; }
+        public Item(byte edge, float ratio) : this(Kind.EdgeCross) { Edge = edge; Ratio = ratio; }
     }
 
     private readonly KvmClient _client;
@@ -67,7 +69,7 @@ public sealed class InputSender : IDisposable
     public void EnqueueWheel(in MouseWheelEvent e) => Add(new Item(e));
     public void EnqueueReleaseAll() => Add(new Item(Kind.ReleaseAll));
     public void EnqueueControlState(bool remote) => Add(new Item(remote));
-    public void EnqueueEdgeCross(byte direction) => Add(new Item(direction));
+    public void EnqueueEdgeCross(byte direction, float ratio = -1f) => Add(new Item(direction, ratio));
 
     private void Add(in Item item)
     {
@@ -151,7 +153,7 @@ public sealed class InputSender : IDisposable
             case Kind.Wheel: return len + Frames.WriteMouseWheel(_buf.AsSpan(len), item.Wheel);
             case Kind.ReleaseAll: return len + Frames.WriteReleaseAll(_buf.AsSpan(len));
             case Kind.ControlState: return len + Frames.WriteControlState(_buf.AsSpan(len), item.State);
-            case Kind.EdgeCross: return len + Frames.WriteEdgeCross(_buf.AsSpan(len), item.Edge);
+            case Kind.EdgeCross: return len + Frames.WriteEdgeCross(_buf.AsSpan(len), item.Edge, item.Ratio);
             default: return len;
         }
     }

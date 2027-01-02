@@ -15,6 +15,8 @@ internal sealed class InputInjector : IInputSink
     private bool _edgeFired;
     private long _edgeArmedAt;
     private int _wheelLogged;
+    private int _lastX, _lastY;
+    private bool _hasLastPos;
 
     /// <summary>远程控制期间光标碰到设定的「返回边」时触发（笔记本应切回本机）。</summary>
     public event Action? EdgeExitReached;
@@ -35,22 +37,58 @@ internal sealed class InputInjector : IInputSink
         _edgeArmedAt = Environment.TickCount64 + 600; // 刚进入远程控制先给一点缓冲，避免光标本来就在边上立刻被弹回
     }
 
+    /// <summary>贴边落点时的内缩像素：不能贴着边放，否则光标正好落在任务栏上，滚轮会被任务栏吃掉，且稍一动就撞返回边。</summary>
+    private static int EdgeInset(int w, int h) => Math.Max(80, Math.Min(w, h) / 16);
+
     /// <summary>
     /// 从笔记本穿越过来时把台式机光标放到指定边内侧。
-    /// 内缩距离取屏幕短边的 6.25%（至少 80px）：不能贴着边放，否则光标正好落在任务栏上，
-    /// 触控板滚轮会被任务栏吃掉（Windows 默认「悬停在非活动窗口上时滚动它」），而且稍一移动就会触发返回边。
+    /// ratio >= 0 时按该比例沿边取位置（笔记本光标在屏幕左边 → 台式机也在左边），负数取边中点。
     /// </summary>
-    public void PlaceCursorAtEdge(string edgeName)
+    public void PlaceCursorAtEdge(string edgeName, float ratio = -1f)
     {
         if (!ScreenEdges.TryParse(edgeName, out var edge)) return;
         int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
         int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
-        int inset = Math.Max(80, Math.Min(w, h) / 16);
-        var (x, y) = ScreenEdges.InsetPoint(edge, w, h, inset);
+        var (x, y) = ScreenEdges.InsetPointAt(edge, w, h, ratio, EdgeInset(w, h));
         Native.SetCursorPos(x, y);
         _edgeFired = false;
         _edgeArmedAt = Environment.TickCount64 + 800;
-        Log.Info($"台式机光标已放到{edgeName}边内侧: ({x},{y})，屏幕 {w}×{h}");
+        Log.Info(ratio >= 0f
+            ? $"台式机光标已按比例放到{edgeName}边内侧: ({x},{y})，沿边比例 {ratio:0.000}，屏幕 {w}×{h}"
+            : $"台式机光标已放到{edgeName}边内侧: ({x},{y})，屏幕 {w}×{h}");
+    }
+
+    /// <summary>退出远程控制时记住台式机光标当前所在位置，下次进入时恢复（而不是每次都回到底边中点）。</summary>
+    public void RememberPosition()
+    {
+        if (!Native.GetCursorPos(out var p)) return;
+        _lastX = p.X;
+        _lastY = p.Y;
+        _hasLastPos = true;
+        Log.Info($"记住台式机光标位置: ({p.X},{p.Y})");
+    }
+
+    /// <summary>
+    /// 进入远程控制时恢复上次离开时的光标位置；若该位置正好贴着某条屏幕边（退出时通常就停在返回边上），
+    /// 沿该轴向内缩一段，避免一进入就撞返回边或被任务栏吞掉滚轮。没有记录时返回 false（调用方自行放到底边中点）。
+    /// </summary>
+    public bool RestorePosition(string? edgeName)
+    {
+        if (!_hasLastPos) return false;
+        int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+        int inset = EdgeInset(w, h);
+        int x = _lastX, y = _lastY;
+        // 贴边判断：上/左 2px 内，下/右 2px 内
+        if (y >= h - 2) y = Math.Max(0, h - 1 - inset);
+        else if (y <= 1) y = Math.Min(inset, Math.Max(0, h - 1));
+        if (x >= w - 2) x = Math.Max(0, w - 1 - inset);
+        else if (x <= 1) x = Math.Min(inset, Math.Max(0, w - 1));
+        Native.SetCursorPos(x, y);
+        _edgeFired = false;
+        _edgeArmedAt = Environment.TickCount64 + 800;
+        Log.Info($"台式机光标恢复上次位置: ({x},{y})（离开时 ({_lastX},{_lastY})），屏幕 {w}×{h}");
+        return true;
     }
 
     public void Key(in KeyEvent e)

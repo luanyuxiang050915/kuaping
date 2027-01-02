@@ -139,12 +139,16 @@ public static class Frames
 
     public static int WriteFileEnd(Span<byte> dst) => WriteHeader(dst, MessageType.FileEnd, 0);
 
-    /// <summary>边缘穿越：direction 0 = 笔记本进入台式机（放置台式机光标），1 = 台式机退回笔记本。</summary>
-    public static int WriteEdgeCross(Span<byte> dst, byte direction)
+    /// <summary>
+    /// 边缘穿越：direction 0 = 笔记本进入台式机（放置台式机光标），1 = 台式机退回笔记本。
+    /// ratio 为沿边位置比例 0..1（笔记本光标在屏幕上的横向比例），负数表示未提供（按边中点落点）。
+    /// </summary>
+    public static int WriteEdgeCross(Span<byte> dst, byte direction, float ratio = -1f)
     {
-        WriteHeader(dst, MessageType.EdgeCross, 1);
+        WriteHeader(dst, MessageType.EdgeCross, 5);
         dst[5] = direction;
-        return 6;
+        BinaryPrimitives.WriteSingleLittleEndian(dst.Slice(6), ratio);
+        return 10;
     }
 
     // ---- 解码 ----
@@ -201,6 +205,19 @@ public static class Frames
     }
 
     public static byte ReadEdgeCross(ReadOnlySpan<byte> p) => ReadByte(p);
+
+    /// <summary>读边缘穿越帧：direction + 可选的沿边比例（老版本只有 1 字节 direction，此时 ratio 返回 -1）。</summary>
+    public static (byte Direction, float Ratio) ReadEdgeCrossEx(ReadOnlySpan<byte> p)
+    {
+        byte dir = ReadByte(p);
+        float ratio = -1f;
+        if (p.Length >= 5)
+        {
+            ratio = BinaryPrimitives.ReadSingleLittleEndian(p.Slice(1));
+            if (float.IsNaN(ratio) || float.IsInfinity(ratio)) ratio = -1f;
+        }
+        return (dir, ratio);
+    }
 }
 
 public sealed class MessageBuilder

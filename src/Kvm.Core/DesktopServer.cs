@@ -30,7 +30,8 @@ public sealed class DesktopServer : IAsyncDisposable
     public event Action<bool>? ControlStateChanged;
     public event Action<ClipboardFormat, byte[]>? ClipboardReceived;
     public event Action<string>? FileReceived;
-    public event Action<byte>? EdgeCrossed;
+    /// <summary>边缘穿越：参数为 (direction, 沿边比例 ratio，-1 表示未指定)。</summary>
+    public event Action<byte, float>? EdgeCrossed;
 
     /// <summary>新的笔记本请求配对时的确认回调（笔记本名称、对方 IP、当前配对码），返回是否允许。null 表示直接允许。</summary>
     public Func<string, string, string, bool>? ConfirmPairing { get; set; }
@@ -292,8 +293,11 @@ public sealed class DesktopServer : IAsyncDisposable
                         _files.End();
                         break;
                     case MessageType.EdgeCross:
-                        RaiseEdge(Frames.ReadEdgeCross(payload.Span));
-                        break;
+                        {
+                            var (dir, ratio) = Frames.ReadEdgeCrossEx(payload.Span);
+                            RaiseEdge(dir, ratio);
+                            break;
+                        }
                     default:
                         break;
                 }
@@ -344,21 +348,21 @@ public sealed class DesktopServer : IAsyncDisposable
         catch { }
     }
 
-    private void RaiseEdge(byte direction)
+    private void RaiseEdge(byte direction, float ratio)
     {
         var handler = EdgeCrossed;
         if (handler is null) return;
-        try { handler(direction); }
+        try { handler(direction, ratio); }
         catch { }
     }
 
     /// <summary>边缘穿越：1 = 台式机光标碰到返回边，通知笔记本切回。</summary>
-    public async Task<bool> SendEdgeCrossAsync(byte direction)
+    public async Task<bool> SendEdgeCrossAsync(byte direction, float ratio = -1f)
     {
         var stream = _activeStream;
         if (stream is null) return false;
-        var frame = new byte[6];
-        Frames.WriteEdgeCross(frame, direction);
+        var frame = new byte[10];
+        Frames.WriteEdgeCross(frame, direction, ratio);
         try
         {
             await SendLockedAsync(stream, frame, CancellationToken.None).ConfigureAwait(false);

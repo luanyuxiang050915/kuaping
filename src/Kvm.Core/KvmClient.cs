@@ -39,7 +39,8 @@ public sealed class KvmClient : IAsyncDisposable
     public event Action? Disconnected;
     public event Action<ClipboardFormat, byte[]>? ClipboardReceived;
     public event Action<string>? FileReceived;
-    public event Action<byte>? EdgeCrossed;
+    /// <summary>边缘穿越：参数为 (direction, 沿边比例 ratio，-1 表示未指定)。</summary>
+    public event Action<byte, float>? EdgeCrossed;
 
     private KvmClient(TcpClient tcp, NetworkStream stream, FrameReader reader, string peerName, string? receiveDirectory)
     {
@@ -206,8 +207,11 @@ public sealed class KvmClient : IAsyncDisposable
                         _files.End();
                         break;
                     case MessageType.EdgeCross:
-                        RaiseEdge(Frames.ReadEdgeCross(payload.Span));
-                        break;
+                        {
+                            var (dir, ratio) = Frames.ReadEdgeCrossEx(payload.Span);
+                            RaiseEdge(dir, ratio);
+                            break;
+                        }
                     default:
                         break; // 其他消息忽略，保持向前兼容
                 }
@@ -289,11 +293,11 @@ public sealed class KvmClient : IAsyncDisposable
         catch { }
     }
 
-    private void RaiseEdge(byte direction)
+    private void RaiseEdge(byte direction, float ratio)
     {
         var handler = EdgeCrossed;
         if (handler is null) return;
-        try { handler(direction); }
+        try { handler(direction, ratio); }
         catch { }
     }
 

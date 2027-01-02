@@ -582,6 +582,42 @@ public static class Tests
         return Task.CompletedTask;
     }
 
+    /// <summary>等比例穿越：笔记本光标在左边（x 比例小）→ 台式机光标也落在底边靠左；居中、贴边、越界都要夹住。</summary>
+    public static Task ScreenEdges_Proportional_Placement()
+    {
+        const int lw = 2560;              // 笔记本宽度
+        const int dw = 3840, dh = 2160;   // 台式机
+
+        // 笔记本光标在 x=0（最左）→ 比例 0 → 台式机底边 x=0
+        float ratioLeft = 0f / (lw - 1);
+        var (x, y) = ScreenEdges.InsetPointAt(ScreenEdge.Bottom, dw, dh, ratioLeft, 100);
+        Check.Equal(0, x, "比例 0 → 台式机底边最左");
+        Check.Equal(dh - 1 - 100, y, "底边落点向内缩进 100");
+
+        // 笔记本光标在 x=640（左侧 25%）→ 台式机 x ≈ 0.25 × 3839
+        float ratioQuarter = 640f / (lw - 1);
+        var p2 = ScreenEdges.InsetPointAt(ScreenEdge.Bottom, dw, dh, ratioQuarter, 100);
+        Check.True(Math.Abs(p2.X - 960) <= 1, $"比例 0.25 → 台式机 x≈960（实际 {p2.X}）");
+        Check.True(p2.X < dw / 2, "笔记本在左边时台式机也在左边");
+
+        // 笔记本光标在 x=2560（最右）→ 台式机最右
+        var p3 = ScreenEdges.InsetPointAt(ScreenEdge.Bottom, dw, dh, 1f, 100);
+        Check.Equal(dw - 1, p3.X, "比例 1 → 台式机底边最右");
+
+        // 比例缺省（-1）→ 边中点（保持旧行为）
+        var p4 = ScreenEdges.InsetPointAt(ScreenEdge.Bottom, dw, dh, -1f, 100);
+        Check.Equal(dw / 2, p4.X, "未指定比例时取中点");
+
+        // 越界比例夹到 0..1；左右边时按纵向比例取 y
+        var p5 = ScreenEdges.InsetPointAt(ScreenEdge.Right, dw, dh, 2.5f, 100);
+        Check.Equal(dw - 1 - 100, p5.X, "右边落点向内缩进");
+        Check.Equal(dh - 1, p5.Y, "越界比例夹到 1 → 最下端");
+        var p6 = ScreenEdges.InsetPointAt(ScreenEdge.Left, dw, dh, 0.5f, 100);
+        Check.Equal(100, p6.X, "左边落点向内缩进");
+        Check.Equal(dh / 2, p6.Y, "左边纵向比例 0.5 → 中点");
+        return Task.CompletedTask;
+    }
+
     // ---------------- 触控板手势引擎 ----------------
 
     private static Dictionary<uint, TouchpadPoint> Contacts(params (uint Id, float X, float Y)[] pts)
@@ -867,9 +903,16 @@ public static class Tests
         Check.Equal((byte)MessageType.FileEnd, buf[4], "FileEnd 类型");
 
         n = Frames.WriteEdgeCross(buf, 1);
-        Check.Equal(6, n, "EdgeCross 帧长");
+        Check.Equal(10, n, "EdgeCross 帧长（1 字节方向 + 4 字节沿边比例）");
         Check.Equal((byte)MessageType.EdgeCross, buf[4], "EdgeCross 类型");
-        Check.Equal((byte)1, Frames.ReadEdgeCross(buf.AsSpan(5, n - 5)), "EdgeCross 往返");
+        var (edgeDir, edgeRatio) = Frames.ReadEdgeCrossEx(buf.AsSpan(5, n - 5));
+        Check.Equal((byte)1, edgeDir, "EdgeCross 往返（方向）");
+        Check.True(Math.Abs(edgeRatio + 1f) < 1e-6f, $"未指定比例时应为 -1（实际 {edgeRatio}）");
+
+        n = Frames.WriteEdgeCross(buf, 0, 0.25f);
+        var (dir2, ratio2) = Frames.ReadEdgeCrossEx(buf.AsSpan(5, n - 5));
+        Check.Equal((byte)0, dir2, "EdgeCross 往返（带比例的方向）");
+        Check.True(Math.Abs(ratio2 - 0.25f) < 1e-6f, $"沿边比例往返（实际 {ratio2}）");
         return Task.CompletedTask;
     }
 
@@ -998,21 +1041,25 @@ public static class Tests
         string pin = f.Server.EnsurePin();
         var res = await KvmClient.ConnectAsync("127.0.0.1", f.Cfg.TcpPort, "LAPTOP-TEST", null, pin, CancellationToken.None);
 
-        var serverEdges = new List<byte>();
-        f.Server.EdgeCrossed += d => { lock (serverEdges) serverEdges.Add(d); };
-        var clientEdges = new List<byte>();
-        res.Client.EdgeCrossed += d => { lock (clientEdges) clientEdges.Add(d); };
+        var serverEdges = new List<(byte Dir, float Ratio)>();
+        f.Server.EdgeCrossed += (d, r) => { lock (serverEdges) serverEdges.Add((d, r)); };
+        var clientEdges = new List<(byte Dir, float Ratio)>();
+        res.Client.EdgeCrossed += (d, r) => { lock (clientEdges) clientEdges.Add((d, r)); };
 
         using (var sender = new InputSender(res.Client))
         {
-            sender.EnqueueEdgeCross(0);
+            sender.EnqueueEdgeCross(0, 0.25f);
             await Check.WaitUntil(() => { lock (serverEdges) return serverEdges.Count >= 1; }, "台式机收到 EdgeCross(0)");
         }
-        lock (serverEdges) Check.Equal((byte)0, serverEdges[0], "进入方向为 0");
+        lock (serverEdges)
+        {
+            Check.Equal((byte)0, serverEdges[0].Dir, "进入方向为 0");
+            Check.True(Math.Abs(serverEdges[0].Ratio - 0.25f) < 1e-6f, $"沿边比例应传到台式机（实际 {serverEdges[0].Ratio}）");
+        }
 
         Check.True(await f.Server.SendEdgeCrossAsync(1), "台式机发送 EdgeCross(1)");
         await Check.WaitUntil(() => { lock (clientEdges) return clientEdges.Count >= 1; }, "笔记本收到 EdgeCross(1)");
-        lock (clientEdges) Check.Equal((byte)1, clientEdges[0], "返回方向为 1");
+        lock (clientEdges) Check.Equal((byte)1, clientEdges[0].Dir, "返回方向为 1");
 
         await res.Client.DisposeAsync();
         await Check.WaitUntil(() => !f.Server.HasClient, "断开后清理会话");

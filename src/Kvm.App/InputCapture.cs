@@ -67,15 +67,43 @@ internal sealed class InputCapture : IDisposable
         _edgeEnter = e is null ? -1 : (int)e.Value;
     }
 
-    /// <summary>把本机光标放到指定屏幕边缘中点（向内缩进几像素，避免立刻反向穿越）。</summary>
-    public void PlaceCursorAtEdge(string edgeName)
+    // 退出远程改为 RestoreCursorPosition：回到进入前的位置，仅在贴着触发边时才内缩
+
+
+    /// <summary>进入远程控制前保存的本机光标位置（虚拟屏坐标）。</summary>
+    public (int X, int Y) SavedCursor => (_savedX, _savedY);
+
+    /// <summary>进入远程控制前光标在主屏上的横向比例 0..1（用于把台式机光标放到对应的等比例位置）。</summary>
+    public float SavedXRatio()
     {
-        if (!ScreenEdges.TryParse(edgeName, out var edge)) return;
-        int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
-        int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
-        // 内缩 32px：别贴着边放，否则退回来后鼠标轻微上移就会立刻又穿越过去
-        var (x, y) = ScreenEdges.InsetPoint(edge, w, h, 32);
-        Native.SetCursorPos(x, y);
+        int w = _screenW > 1 ? _screenW : Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        if (w <= 1) return 0.5f;
+        return Math.Clamp(_savedX / (float)(w - 1), 0f, 1f);
+    }
+
+    /// <summary>
+    /// 退出远程控制后把光标放回进入前的位置：SetRemoteMode(false) 已经恢复过原坐标，
+    /// 这里只在该坐标正好贴着触发边时沿该轴向内缩一点（默认 32px），避免退回来后轻轻一推又穿越过去。
+    /// 不贴边就原样保留（热键切换回来也是原来那个位置）。
+    /// </summary>
+    public void RestoreCursorPosition(string? edgeName, int inset = 32)
+    {
+        if (!Native.GetCursorPos(out var p)) return;
+        int x = p.X, y = p.Y;
+        if (ScreenEdges.TryParse(edgeName, out var edge))
+        {
+            int w = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+            int h = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+            switch (edge)
+            {
+                case ScreenEdge.Top: if (y <= 1) y = Math.Min(inset, Math.Max(0, h - 1)); break;
+                case ScreenEdge.Bottom: if (y >= h - 2) y = Math.Max(0, h - 1 - inset); break;
+                case ScreenEdge.Left: if (x <= 1) x = Math.Min(inset, Math.Max(0, w - 1)); break;
+                case ScreenEdge.Right: if (x >= w - 2) x = Math.Max(0, w - 1 - inset); break;
+            }
+        }
+        if (x != p.X || y != p.Y) Native.SetCursorPos(x, y);
+        Log.Info($"笔记本光标恢复到进入前位置: ({x},{y})（进入前 ({_savedX},{_savedY})）");
     }
 
     public void SetRemoteMode(bool on)

@@ -216,14 +216,30 @@ internal sealed class TrayApp : ApplicationContext
             _server.ClientDisconnected += name =>
             {
                 Log.Info($"笔记本已断开: {name}");
+                if (_desktopRemote) _injector?.RememberPosition();
                 _desktopRemote = false;
                 _injector?.SetEdgeExit(null);
                 UpdateStatus();
             };
             _server.ControlStateChanged += remote =>
             {
+                bool wasRemote = _desktopRemote;
                 _desktopRemote = remote;
-                _injector?.SetEdgeExit(remote && _cfg.EdgeSwitch ? _cfg.DesktopEdge : null);
+                var inj = _injector;
+                if (inj != null && _cfg.EdgeSwitch)
+                {
+                    if (remote && !wasRemote)
+                    {
+                        // 进入远程控制：恢复上次离开时的光标位置（贴边自动内缩）；没有记录就放到底边中点
+                        if (!inj.RestorePosition(_cfg.DesktopEdge)) inj.PlaceCursorAtEdge(_cfg.DesktopEdge);
+                    }
+                    else if (!remote && wasRemote)
+                    {
+                        // 退出远程控制：记住此刻光标位置，下次进入恢复
+                        inj.RememberPosition();
+                    }
+                }
+                inj?.SetEdgeExit(remote && _cfg.EdgeSwitch ? _cfg.DesktopEdge : null);
                 Log.Info($"远程控制状态: {remote}");
                 UpdateStatus();
                 if (remote) Notify("笔记本正在控制本机", "在笔记本上按热键即可切回");
@@ -331,7 +347,7 @@ internal sealed class TrayApp : ApplicationContext
         else EnterRemote();
     }
 
-    private void EnterRemote()
+    private void EnterRemote(bool viaEdge = false)
     {
         var client = _client;
         var sender = _sender;
@@ -349,10 +365,11 @@ internal sealed class TrayApp : ApplicationContext
         Ui(() => _touchpad?.SetActive(true));
         sender.EnqueueReleaseAll();
         sender.EnqueueControlState(true);
-        // 进入远程控制时让台式机把光标挪到「返回边」内侧（而不是留在上次退出时的屏幕底边/任务栏上），
-        // 否则滚轮会被任务栏吃掉，且稍一移动就误触发返回
-        if (_cfg.EdgeSwitch) sender.EnqueueEdgeCross(0);
-        Log.Info("进入远程控制");
+        // 边缘穿越进入：把笔记本光标此刻的横向比例发给台式机，让它把光标放到台式机屏幕上等比例的位置（左边→左边）。
+        // 热键进入不发落点，台式机会恢复上次离开时的光标位置（没有记录则放到底边中点）。
+        if (_cfg.EdgeSwitch && viaEdge)
+            sender.EnqueueEdgeCross(0, _capture?.SavedXRatio() ?? 0.5f);
+        Log.Info("进入远程控制" + (viaEdge ? "（边缘穿越）" : "（热键）"));
         UpdateStatus();
     }
 
@@ -367,8 +384,8 @@ internal sealed class TrayApp : ApplicationContext
         });
         TouchpadActivity.Clear();
         _capture?.SetRemoteMode(false);
-        // 退出后光标若落在触发边上（例如从顶边进入时保存的位置就是 y=0），往里挪一点，避免下一次鼠标移动立刻又穿越
-        if (_cfg.EdgeSwitch && !_isDesktop) _capture?.PlaceCursorAtEdge(_cfg.LaptopEdge);
+        // 光标回到进入远程前的位置；只有该位置正好贴着触发边时才往里挪一点，避免立刻又穿越过去
+        _capture?.RestoreCursorPosition(_cfg.EdgeSwitch && !_isDesktop ? _cfg.LaptopEdge : null);
         _edgeBlockedUntil = Environment.TickCount64 + 800;
         var sender = _sender;
         if (sender != null)
@@ -399,11 +416,11 @@ internal sealed class TrayApp : ApplicationContext
         if (!_cfg.EdgeSwitch || _remote) return;
         if (Environment.TickCount64 < _edgeBlockedUntil) return;
         if (_client is not { IsConnected: true } || _sender is null) return;
-        Ui(EnterRemote);
+        Ui(() => EnterRemote(viaEdge: true));
     }
 
     /// <summary>台式机反馈：光标在台式机屏幕上碰到了返回边（direction==1），笔记本切回本机。</summary>
-    private void OnClientEdgeCrossed(byte direction)
+    private void OnClientEdgeCrossed(byte direction, float ratio)
     {
         if (direction != 1) return;
         Ui(() => ExitRemote("边缘穿越"));
@@ -840,11 +857,11 @@ internal sealed class TrayApp : ApplicationContext
         _ => edge,
     };
 
-    /// <summary>笔记本发来的 EdgeCross(0)：把台式机光标放到返回边（默认屏幕底部）内侧。</summary>
-    private void OnDesktopEdgeCrossed(byte direction)
+    /// <summary>笔记本发来的 EdgeCross(0)：把台式机光标放到返回边（默认屏幕底部）内侧，横向位置按笔记本发来的比例。</summary>
+    private void OnDesktopEdgeCrossed(byte direction, float ratio)
     {
         if (direction != 0) return;
-        _injector?.PlaceCursorAtEdge(_cfg.DesktopEdge);
+        _injector?.PlaceCursorAtEdge(_cfg.DesktopEdge, ratio);
     }
 
     /// <summary>远程控制时台式机光标碰到了返回边：通知笔记本切回本机。</summary>
